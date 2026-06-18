@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Private Messenger</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="loading" id="loadingPanel">
+        <div class="loader"></div>
+        <h1>Private Messenger</h1>
+        <p>Загружаем защищенную сессию...</p>
+      </section>
+
+      <section class="auth hidden" id="authPanel">
+        <div>
+          <h1>Private Messenger</h1>
+          <p>Локальная версия с клиентским шифрованием сообщений, профиля и приватного ключа.</p>
+        </div>
+
+        <div class="tabs">
+          <button class="tab active" data-tab="register">Регистрация</button>
+          <button class="tab" data-tab="login">Вход</button>
+        </div>
+
+        <form id="registerForm" class="form">
+          <label>Отображаемое имя<input name="displayName" autocomplete="name" required /></label>
+          <label>Username<input name="username" autocomplete="username" required minlength="3" /></label>
+          <label>Пароль<input name="password" autocomplete="new-password" type="password" required minlength="8" /></label>
+          <button type="submit">Создать аккаунт</button>
+        </form>
+
+        <form id="loginForm" class="form hidden">
+          <label>Username<input name="username" autocomplete="username" required /></label>
+          <label>Пароль<input name="password" autocomplete="current-password" type="password" required /></label>
+          <button type="submit">Войти</button>
+        </form>
+        <p class="status" id="authStatus"></p>
+      </section>
+
+      <section class="messenger hidden" id="messengerPanel">
+        <aside class="sidebar">
+          <div class="searchArea">
+            <button class="me" id="profileButton" type="button">
+              <span class="avatarButton">
+                <span class="avatar avatarLarge" id="profileAvatar"></span>
+                <span class="profileSidebarStatusDot" id="profileSidebarStatusDot"></span>
+              </span>
+              <span>
+                <h2 id="profileName">Аккаунт</h2>
+                <p id="profileUsername"></p>
+              </span>
+            </button>
+
+            <form class="searchForm" id="searchForm">
+              <input id="searchInput" placeholder="Найти username" autocomplete="off" />
+              <button type="submit">Найти</button>
+            </form>
+            <div class="searchResult hidden" id="searchResult"></div>
+          </div>
+
+          <div class="chatList" id="chatList"></div>
+
+          <div class="sidebarActions">
+            <button class="settingsButton" id="settingsButton" type="button" title="Настройки">
+              <i class="fa-solid fa-gear"></i>
+            </button>
+            <button id="logoutButton" class="secondary">Выйти</button>
+          </div>
+        </aside>
+
+        <section class="chat">
+          <header class="chatHeader" id="chatHeader">
+            <div class="avatar avatarHeader hidden" id="chatAvatar"></div>
+          </header>
+
+          <div class="messages" id="messages">
+            <div class="emptyChatState">
+              <i class="fa-regular fa-comments"></i>
+              <h2>Выберите чат</h2>
+              <p>Найдите пользователя слева или откройте сохраненный диалог.</p>
+            </div>
+          </div>
+
+          <div class="composerNotice hidden" id="composerNotice"></div>
+
+          <form class="composer" id="messageForm">
+            <button class="composerIconButton" id="attachButton" type="button" title="Прикрепить файл">
+              <i class="fa-solid fa-paperclip"></i>
+            </button>
+            <textarea id="messageText" placeholder="Сообщение" rows="1"></textarea>
+            <button class="composerIconButton" id="voiceButton" type="button" title="Голосовое сообщение">
+              <i class="fa-solid fa-microphone"></i>
+            </button>
+            <button class="composerIconButton sendIconButton" id="sendButton" type="submit" title="Отправить">
+              <i class="fa-solid fa-arrow-up"></i>
+            </button>
+          </form>
+          <p class="status" id="chatStatus"></p>
+        </section>
+      </section>
+
+      <section class="profileModal hidden" id="profileModal" aria-modal="true" role="dialog">
+        <div class="profileSheet">
+          <button class="modalClose" id="profileCloseButton" type="button" title="Закрыть">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+
+          <div class="profileView" id="profileView">
+            <div class="profileViewHero">
+              <div class="profilePreviewAvatarWrap">
+                <span class="avatar profileModalAvatar" id="profileModalAvatar"></span>
+                <span class="profileStatusDot" id="profileStatusDot"></span>
+              </div>
+              <h2 id="profileModalName">Аккаунт</h2>
+            </div>
+
+            <div class="profileViewInfo" id="profileViewInfo">
+              <div class="profileViewRow" id="profileUsernameRow">
+                <span>Username</span>
+                <button class="copyUsernameButton" id="profileInfoUsername" type="button"></button>
+              </div>
+              <div class="profileViewRow hidden" id="profileBirthdayRow">
+                <span>День рождения</span>
+                <strong id="profileBirthdayText"></strong>
+              </div>
+              <div class="profileViewRow hidden" id="profileDescriptionRow">
+                <span>Описание</span>
+                <p id="profilePreviewDescription"></p>
+              </div>
+            </div>
+
+            <button id="openProfileEditorButton" type="button">Настроить профиль</button>
+          </div>
+
+          <div class="profileEditor hidden" id="profileEditor">
+          <button class="secondary profileBackButton" id="backToProfileViewButton" type="button">
+            <i class="fa-solid fa-arrow-left"></i>
+            К профилю
+          </button>
+
+          <div class="profileEditorDemo">
+            <div class="profileEditorDemoAvatarWrap">
+              <span class="avatar profileEditorDemoAvatar" id="profileEditorDemoAvatar"></span>
+              <span class="profileStatusDot" id="profileEditorDemoStatusDot"></span>
+            </div>
+            <div>
+              <strong id="profileEditorDemoName">Аккаунт</strong>
+              <span id="profileEditorDemoUsername"></span>
+              <p id="profileEditorDemoDescription"></p>
+            </div>
+          </div>
+
+          <div class="profileTabs" role="tablist" aria-label="Настройки профиля">
+            <button class="profileTab active" type="button" data-profile-tab="avatar">Аватар</button>
+            <button class="profileTab" type="button" data-profile-tab="info">Информация</button>
+            <button class="profileTab" type="button" data-profile-tab="view">Вид</button>
+          </div>
+
+          <div class="profileTabPanel" data-profile-panel="avatar">
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Градиент</h3>
+                <p>Выберите готовую палитру или соберите свою.</p>
+              </div>
+              <div class="gradientGrid" id="gradientGrid"></div>
+              <div class="manualGradient">
+                <label>Цвет 1<input id="avatarColorStart" type="color" /></label>
+                <label>Цвет 2<input id="avatarColorEnd" type="color" /></label>
+                <button id="applyManualGradientButton" type="button">Применить</button>
+              </div>
+            </section>
+
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Фото</h3>
+                <p>Загрузите фото, настройте кадр, масштаб и поворот.</p>
+              </div>
+              <label class="photoPicker">
+                <input id="avatarFile" type="file" accept="image/*" />
+                Загрузить фото
+              </label>
+              <div class="photoCropper hidden" id="photoCropper">
+                <canvas id="photoCropCanvas" width="256" height="256"></canvas>
+                <label>Масштаб<input id="avatarZoom" type="range" min="1" max="3" step="0.01" value="1" /></label>
+                <label>Сдвиг X<input id="avatarOffsetX" type="range" min="-100" max="100" step="1" value="0" /></label>
+                <label>Сдвиг Y<input id="avatarOffsetY" type="range" min="-100" max="100" step="1" value="0" /></label>
+                <label>Поворот<input id="avatarRotate" type="range" min="-180" max="180" step="1" value="0" /></label>
+                <button id="applyPhotoCropButton" type="button">Применить фото</button>
+              </div>
+              <button class="secondary" id="removePhotoButton" type="button">Вернуться к градиенту</button>
+            </section>
+          </div>
+
+          <div class="profileTabPanel hidden" data-profile-panel="info">
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Основное</h3>
+                <p>Эти данные сохраняются в зашифрованном профиле.</p>
+              </div>
+              <label>Отображаемое имя<input id="profileDisplayNameInput" maxlength="48" /></label>
+              <label>День рождения<input id="profileBirthdayInput" type="date" /></label>
+              <div class="descriptionRow">
+                <label>Описание<textarea id="profileDescription" placeholder="Добавить описание" rows="4" maxlength="180"></textarea></label>
+                <span id="profileDescriptionCounter">0/180</span>
+              </div>
+            </section>
+
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Статус</h3>
+              </div>
+              <div class="presenceChoices">
+                <button class="presenceChoice active" type="button" data-presence-mode="online"><span class="presenceDot online"></span>В сети</button>
+                <button class="presenceChoice" type="button" data-presence-mode="dnd"><span class="presenceDot dnd"></span>Не беспокоить</button>
+              </div>
+            </section>
+          </div>
+
+          <div class="profileTabPanel hidden" data-profile-panel="view">
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Форма аватара</h3>
+                <p>Выберите круг или мягкий квадрат.</p>
+              </div>
+              <div class="shapeChoices">
+                <button class="shapeChoice active" type="button" data-avatar-shape="circle">Круг</button>
+                <button class="shapeChoice" type="button" data-avatar-shape="rounded">Скругленный квадрат</button>
+              </div>
+            </section>
+
+            <section class="profileSection">
+              <div class="profileSectionTitle">
+                <h3>Пресеты</h3>
+                <p>Сохраните несколько вариантов внешнего вида.</p>
+              </div>
+              <div class="presetActions">
+                <button id="savePresetButton" type="button">Сохранить пресет</button>
+              </div>
+              <div class="profilePresets" id="profilePresets"></div>
+            </section>
+          </div>
+
+          <div class="profileActions">
+            <button class="secondary" id="undoProfileButton" type="button">Отменить изменения</button>
+            <button id="saveProfileButton" type="button">Сохранить сейчас</button>
+          </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="peerProfileModal hidden" id="peerProfileModal" aria-modal="true" role="dialog">
+        <div class="peerProfileSheet">
+          <button class="modalClose" id="peerProfileCloseButton" type="button" title="Закрыть">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+
+          <div class="profileView">
+            <div class="profileViewHero">
+              <div class="profilePreviewAvatarWrap">
+                <span class="avatar profileModalAvatar" id="peerProfileAvatar"></span>
+                <span class="profileStatusDot" id="peerProfileStatusDot"></span>
+              </div>
+              <h2 id="peerProfileName">Собеседник</h2>
+            </div>
+
+            <div class="profileViewInfo" id="peerProfileInfo">
+              <div class="profileViewRow" id="peerProfileUsernameRow">
+                <span>Username</span>
+                <strong id="peerProfileUsername"></strong>
+              </div>
+              <div class="profileViewRow hidden" id="peerProfileDescriptionRow">
+                <span>Описание</span>
+                <p id="peerProfileDescription"></p>
+              </div>
+              <div class="profileViewRow hidden" id="peerProfileBirthdayRow">
+                <span>День рождения</span>
+                <strong id="peerProfileBirthday"></strong>
+              </div>
+              <div class="profileViewRow hidden" id="peerProfileStatusRow">
+                <span>Статус</span>
+                <strong id="peerProfileStatus"></strong>
+              </div>
+            </div>
+
+            <div class="peerShared hidden" id="peerShared">
+              <div class="peerSharedTabs" id="peerSharedTabs"></div>
+              <div class="peerSharedCategory hidden" id="peerSharedMedia">
+                <h3>Медиа</h3>
+                <div class="peerSharedList"></div>
+              </div>
+              <div class="peerSharedCategory hidden" id="peerSharedFiles">
+                <h3>Файлы</h3>
+                <div class="peerSharedList"></div>
+              </div>
+              <div class="peerSharedCategory hidden" id="peerSharedVoices">
+                <h3>Голосовые</h3>
+                <div class="peerSharedList"></div>
+              </div>
+              <div class="peerSharedCategory hidden" id="peerSharedLinks">
+                <h3>Ссылки</h3>
+                <div class="peerSharedList"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settingsModal hidden" id="settingsModal" aria-modal="true" role="dialog">
+        <div class="settingsSheet">
+          <button class="modalClose" id="settingsCloseButton" type="button" title="Закрыть">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+
+          <div class="settingsHeader">
+            <span class="settingsIcon"><i class="fa-solid fa-gear"></i></span>
+            <div>
+              <h2>Настройки</h2>
+              <p>Управление приложением и приватностью</p>
+            </div>
+          </div>
+
+          <div class="settingsSections">
+            <button class="settingsRow" id="settingsProfileButton" type="button" data-settings-section="profile" data-settings-title="Профиль" data-settings-description="Имя, описание, аватар">
+              <i class="fa-solid fa-user"></i>
+              <span><strong>Профиль</strong><small>Имя, описание, аватар</small></span>
+            </button>
+            <button class="settingsRow" type="button" data-settings-section="privacy" data-settings-title="Приватность" data-settings-description="Ключи, сессии, безопасность">
+              <i class="fa-solid fa-lock"></i>
+              <span><strong>Приватность</strong><small>Ключи, сессии, безопасность</small></span>
+            </button>
+            <button class="settingsRow" type="button" data-settings-section="notifications" data-settings-title="Уведомления" data-settings-description="Звуки и оповещения">
+              <i class="fa-solid fa-bell"></i>
+              <span><strong>Уведомления</strong><small>Звуки и оповещения</small></span>
+            </button>
+            <button class="settingsRow" type="button" data-settings-section="appearance" data-settings-title="Внешний вид" data-settings-description="Тема и оформление">
+              <i class="fa-solid fa-palette"></i>
+              <span><strong>Внешний вид</strong><small>Тема и оформление</small></span>
+            </button>
+            <button class="settingsRow" type="button" data-settings-section="data" data-settings-title="Данные" data-settings-description="Хранилище и экспорт">
+              <i class="fa-solid fa-database"></i>
+              <span><strong>Данные</strong><small>Хранилище и экспорт</small></span>
+            </button>
+          </div>
+
+          <section class="settingsDetail hidden" id="settingsDetail">
+            <header class="settingsDetailHeader">
+              <button class="settingsBackButton" id="settingsBackButton" type="button" title="Назад">
+                <i class="fa-solid fa-arrow-left"></i>
+              </button>
+              <div>
+                <h2 id="settingsDetailTitle">Раздел</h2>
+                <p id="settingsDetailDescription"></p>
+              </div>
+              <button class="modalClose settingsDetailClose" id="settingsDetailCloseButton" type="button" title="Закрыть">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+            </header>
+            <div class="settingsDetailBody" id="settingsDetailBody"></div>
+          </section>
+        </div>
+      </section>
+
+      <div class="messageContextMenu hidden" id="messageContextMenu">
+        <button type="button" data-action="reply"><i class="fa-solid fa-share"></i><span>Ответить</span></button>
+        <button type="button" data-action="select"><i class="fa-regular fa-circle-check"></i><span>Выбрать</span></button>
+        <button type="button" data-action="edit"><i class="fa-solid fa-pen-to-square"></i><span>Изменить</span></button>
+        <button type="button" data-action="pin"><span class="contextPinIcon" aria-hidden="true"></span><span>Закрепить</span></button>
+        <button type="button" data-action="copy"><i class="fa-solid fa-copy"></i><span>Копировать</span></button>
+        <button type="button" data-action="delete"><i class="fa-solid fa-trash"></i><span>Удалить</span></button>
+      </div>
+    </main>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
