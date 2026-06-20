@@ -2797,7 +2797,7 @@ function croppedPhotoAvatar() {
 
 els.registerForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  setStatus(els.authStatus, "Создаю ключи и шифрую профиль...");
+  setStatus(els.authStatus, "Проверка регистрации");
   const form = new FormData(event.currentTarget);
   const password = form.get("password");
   const keys = await generateKeys();
@@ -2856,7 +2856,7 @@ els.registerForm.addEventListener("submit", async (event) => {
 
 els.loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  setStatus(els.authStatus, "Расшифровываю локальный ключ...");
+  setStatus(els.authStatus, "Вход в мессенджер");
   const form = new FormData(event.currentTarget);
   const password = form.get("password");
 
