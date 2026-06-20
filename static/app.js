@@ -251,6 +251,13 @@ let voiceWaveformLevels = [];
 let searchTimer = null;
 let draftFiles = [];
 const pendingUploads = new Map();
+const mobileLayoutQuery = window.matchMedia("(max-width: 820px)");
+let mobileChatOpen = false;
+let messageLongPressTimer = null;
+let messageLongPressStart = null;
+let messageLongPressTriggered = false;
+let suppressMessageContextDismissal = false;
+let mobileContextMessagePreview = null;
 const chatSearch = {
   active: false,
   query: "",
@@ -360,6 +367,12 @@ const selectContextButton = els.messageContextMenu.querySelector('[data-action="
 if (selectContextButton) {
   els.messageContextMenu.append(selectContextButton);
 }
+const messageContextSheet = document.createElement("div");
+messageContextSheet.className = "messageContextSheet";
+while (els.messageContextMenu.firstChild) {
+  messageContextSheet.append(els.messageContextMenu.firstChild);
+}
+els.messageContextMenu.append(messageContextSheet);
 
 const pinnedPanel = document.createElement("div");
 pinnedPanel.className = "pinnedPanel hidden";
@@ -1004,12 +1017,37 @@ function hideSearchResult() {
 
 function hideMessageContextMenu() {
   if (els.messageContextMenu.classList.contains("hidden")) {
+    clearMobileContextTarget();
     contextMessage = null;
     return;
   }
-  hideAnimatedElement(els.messageContextMenu, 140, "isHiding", () => {
+  const closeDuration = els.messageContextMenu.classList.contains("mobileSheet") ? 180 : 140;
+  hideAnimatedElement(els.messageContextMenu, closeDuration, "isHiding", () => {
+    els.messageContextMenu.classList.remove("mobileSheet");
+    clearMobileContextTarget();
     contextMessage = null;
   });
+}
+
+function clearMobileContextTarget() {
+  mobileContextMessagePreview?.remove();
+  mobileContextMessagePreview = null;
+  els.chat?.classList.remove("mobileContextBlurred");
+}
+
+function setMobileContextTarget(messageId) {
+  clearMobileContextTarget();
+  const source = els.messages.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+  if (!source) return;
+  const rect = source.getBoundingClientRect();
+  const preview = source.cloneNode(true);
+  preview.classList.add("mobileContextMessagePreview");
+  preview.style.setProperty("--context-preview-left", `${rect.left}px`);
+  preview.style.setProperty("--context-preview-top", `${rect.top}px`);
+  preview.style.setProperty("--context-preview-width", `${rect.width}px`);
+  els.messageContextMenu.append(preview);
+  mobileContextMessagePreview = preview;
+  els.chat?.classList.add("mobileContextBlurred");
 }
 
 function hideChatContextMenu() {
@@ -1093,10 +1131,17 @@ function toggleMessageSelection(message, forceSelected = null) {
   renderActiveChatWhenUseful({ force: true, preserveScroll: true });
 }
 
-function showMessageContextMenu(event, message) {
+function showMessageContextMenu(event, message, options = {}) {
   event.preventDefault();
   hideChatContextMenu();
   contextMessage = message;
+  const mobileSheet = Boolean(options.mobileSheet && mobileLayoutQuery.matches);
+  els.messageContextMenu.classList.toggle("mobileSheet", mobileSheet);
+  if (mobileSheet) {
+    setMobileContextTarget(message.id);
+  } else {
+    clearMobileContextTarget();
+  }
   const isOwnMessage = message.direction === "out";
   ["edit", "delete"].forEach((action) => {
     const button = els.messageContextMenu.querySelector(`[data-action="${action}"]`);
@@ -1112,11 +1157,58 @@ function showMessageContextMenu(event, message) {
     pinButton.querySelector("span:last-child").textContent = isPinned ? "Открепить" : "Закрепить";
   }
   showAnimatedElement(els.messageContextMenu);
+  if (mobileSheet) {
+    els.messageContextMenu.style.left = "0";
+    els.messageContextMenu.style.top = "0";
+    return;
+  }
   const rect = els.messageContextMenu.getBoundingClientRect();
   const x = Math.min(event.clientX, window.innerWidth - rect.width - 8);
   const y = Math.min(event.clientY, window.innerHeight - rect.height - 8);
   els.messageContextMenu.style.left = `${Math.max(8, x)}px`;
   els.messageContextMenu.style.top = `${Math.max(8, y)}px`;
+}
+
+function clearMessageLongPress() {
+  if (messageLongPressTimer) {
+    window.clearTimeout(messageLongPressTimer);
+    messageLongPressTimer = null;
+  }
+  messageLongPressStart = null;
+}
+
+function bindMobileMessageLongPress(bubble, message) {
+  bubble.addEventListener("pointerdown", (event) => {
+    if (!mobileLayoutQuery.matches || event.pointerType === "mouse" || event.button !== 0) return;
+    clearMessageLongPress();
+    messageLongPressTriggered = false;
+    messageLongPressStart = { x: event.clientX, y: event.clientY };
+    messageLongPressTimer = window.setTimeout(() => {
+      messageLongPressTimer = null;
+      messageLongPressTriggered = true;
+      showMessageContextMenu(event, message, { mobileSheet: true });
+    }, 500);
+  });
+
+  bubble.addEventListener("pointermove", (event) => {
+    if (!messageLongPressStart) return;
+    const moved = Math.hypot(event.clientX - messageLongPressStart.x, event.clientY - messageLongPressStart.y);
+    if (moved > 12) clearMessageLongPress();
+  });
+
+  bubble.addEventListener("pointerup", () => {
+    clearMessageLongPress();
+    if (!messageLongPressTriggered) return;
+    suppressMessageContextDismissal = true;
+    messageLongPressTriggered = false;
+    window.setTimeout(() => {
+      suppressMessageContextDismissal = false;
+    }, 0);
+  });
+  bubble.addEventListener("pointercancel", () => {
+    clearMessageLongPress();
+    messageLongPressTriggered = false;
+  });
 }
 
 function resizeMessageInput() {
@@ -1335,6 +1427,7 @@ function registerSocketHandlers(socket) {
     setStatus(els.chatStatus, "Чат удален у обоих");
   });
   socket.on("chat:reaction_changed", (event) => {
+    let updatedMessage = null;
     state.messages = state.messages.map((message) => {
       if (message.id !== event.message_id) return message;
       const reactions = (message.reactions || []).filter((reaction) => reaction.user_id !== event.reaction?.user_id);
@@ -1342,9 +1435,12 @@ function registerSocketHandlers(socket) {
         pendingReactionAnimationKeys.add(reactionAnimationKey(message.id, event.reaction));
         reactions.push(event.reaction);
       }
-      return { ...message, reactions };
+      updatedMessage = { ...message, reactions };
+      return updatedMessage;
     });
-    renderActiveChatWhenUseful({ preserveScroll: true });
+    if (!updatedMessage || !patchMessageReactions(updatedMessage)) {
+      renderActiveChatWhenUseful({ preserveScroll: true });
+    }
   });
   socket.on("chat:messages_read", (event) => {
     state.messages = state.messages.map((message) => (
@@ -1523,7 +1619,10 @@ async function setMessageReaction(message, reaction) {
     const reactions = result.removed ? ownRemoved : [...ownRemoved, result.reaction];
     return { ...item, reactions };
   });
-  renderActiveChat({ preserveScroll: true });
+  const updatedMessage = state.messages.find((item) => item.id === message.id);
+  if (!updatedMessage || !patchMessageReactions(updatedMessage)) {
+    renderActiveChat({ preserveScroll: true });
+  }
 }
 
 function animateMessageRemoval(messageId) {
@@ -1597,6 +1696,64 @@ function renderMessageReactions(message) {
       ${reactionsHtml}
     </div>
   `;
+}
+
+function createMessageMeta(message) {
+  const meta = document.createElement("time");
+  meta.className = "messageMeta";
+  meta.innerHTML = `<span>${timeOnly(message.created_at)}${message.payload.edited ? " · изменено" : ""}</span>${readReceiptHtml(message)}`;
+  return meta;
+}
+
+function createMessageReactions(message) {
+  const html = renderMessageReactions(message);
+  if (!html) return null;
+  const template = document.createElement("template");
+  template.innerHTML = html.trim();
+  return template.content.firstElementChild;
+}
+
+function patchMessageReactions(message) {
+  if (message.peer_id !== state.activeChatId) return false;
+  const bubble = els.messages.querySelector(`[data-message-id="${CSS.escape(message.id)}"]`);
+  const messageMain = bubble?.querySelector(".messageMain");
+  if (!bubble || !messageMain) return false;
+
+  const wasNearBottom = isMessagesNearBottom();
+  const previousScrollHeight = els.messages.scrollHeight;
+  const previousBubbleTop = bubble.getBoundingClientRect().top;
+  const previousMessagesTop = els.messages.getBoundingClientRect().top;
+  const meta = messageMain.querySelector(".messageMeta") || createMessageMeta(message);
+  const existingBottom = messageMain.querySelector(".messageBottom");
+  const reactions = createMessageReactions(message);
+  const isMedia = bubble.classList.contains("bubble--media");
+
+  if (reactions) {
+    const bottom = document.createElement("div");
+    bottom.className = "messageBottom";
+    bottom.append(reactions);
+    if (isMedia) {
+      messageMain.append(meta, bottom);
+    } else {
+      messageMain.classList.add("messageMain--with-reactions");
+      bottom.append(meta);
+      messageMain.append(bottom);
+    }
+  } else {
+    messageMain.classList.remove("messageMain--with-reactions");
+    messageMain.append(meta);
+  }
+  existingBottom?.remove();
+
+  const heightDelta = els.messages.scrollHeight - previousScrollHeight;
+  if (wasNearBottom) {
+    els.messages.scrollTop = els.messages.scrollHeight;
+  } else if (previousBubbleTop < previousMessagesTop && heightDelta) {
+    els.messages.scrollTop += heightDelta;
+  }
+  lastActiveChatRenderSignature = activeChatRenderSignature();
+  pendingActiveChatRender = false;
+  return true;
 }
 
 function pinnedPreview(message) {
@@ -2502,6 +2659,8 @@ function renderOwnProfile() {
 
 function openMessenger() {
   showScreen("messenger");
+  mobileChatOpen = false;
+  syncMobileChatView();
   renderOwnProfile();
   renderGradientPicker();
   renderChatList();
@@ -2539,6 +2698,7 @@ async function startChat(peer) {
   els.searchInput.value = "";
   renderChatList();
   renderActiveChat();
+  openActiveChatOnMobile();
   if (pendingForwardMessages.length) {
     try {
       await forwardPendingMessagesToChat(state.chats.get(state.activeChatId));
@@ -2548,6 +2708,29 @@ async function startChat(peer) {
     }
   }
 }
+
+function syncMobileChatView() {
+  const shouldShowChat = mobileLayoutQuery.matches && mobileChatOpen;
+  els.messengerPanel.classList.toggle("mobileChatOpen", shouldShowChat);
+}
+
+function openActiveChatOnMobile() {
+  if (!mobileLayoutQuery.matches || !state.activeChatId) return;
+  mobileChatOpen = true;
+  syncMobileChatView();
+}
+
+function returnToMobileChatList() {
+  if (!mobileLayoutQuery.matches) return;
+  closeChatSearch({ render: false });
+  mobileChatOpen = false;
+  syncMobileChatView();
+}
+
+mobileLayoutQuery.addEventListener("change", () => {
+  mobileChatOpen = false;
+  syncMobileChatView();
+});
 
 function hasChatWithPeer(peer) {
   const peerId = peer?.user_id || peer?.userId;
@@ -4521,6 +4704,7 @@ function renderChatList() {
       state.activeChatId = chat.userId;
       renderChatList();
       renderActiveChat();
+      openActiveChatOnMobile();
       if (pendingForwardMessages.length) {
         try {
           await forwardPendingMessagesToChat(chat);
@@ -4563,6 +4747,9 @@ function renderActiveChat(options = {}) {
   const customPresence = chat.presenceMode === "dnd" ? " · не беспокоить" : "";
   els.chatHeader.classList.add("clickable");
   els.chatHeader.innerHTML = `
+    <button class="chatHeaderBackButton" type="button" title="К списку чатов" data-mobile-chat-back>
+      <i class="fa-solid fa-arrow-left"></i>
+    </button>
     <div class="chatHeaderIdentity">
       ${avatarHtml(chat.avatar, "avatarHeader", chat.avatarShape, chat.presenceMode)}
       <div>
@@ -4584,6 +4771,11 @@ function renderActiveChat(options = {}) {
     } else {
       openChatSearch();
     }
+  });
+  els.chatHeader.querySelector("[data-mobile-chat-back]")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    returnToMobileChatList();
   });
   const chatMessages = state.messages.filter((message) => message.peer_id === chat.userId);
   const searchMatches = getChatSearchMatches(chatMessages);
@@ -4636,6 +4828,7 @@ function renderActiveChat(options = {}) {
     bubble.className = `bubble ${selectionMode ? "selectable" : ""} ${isSelected ? "selected" : ""} ${isSearchTarget ? "searchTarget" : ""}`;
     bubble.dataset.messageId = message.id;
     bubble.addEventListener("contextmenu", (event) => showMessageContextMenu(event, message));
+    bindMobileMessageLongPress(bubble, message);
     bubble.addEventListener("dblclick", (event) => {
       event.preventDefault();
       toggleMessageSelection(message);
@@ -4652,6 +4845,9 @@ function renderActiveChat(options = {}) {
       });
       bubble.append(selectButton);
     }
+    const bubbleInner = document.createElement("div");
+    bubbleInner.className = "bubbleInner";
+    bubble.append(bubbleInner);
     if (message.payload.replyTo) {
       const reply = document.createElement("div");
       reply.className = "replyInMessage";
@@ -4659,11 +4855,17 @@ function renderActiveChat(options = {}) {
         <strong>${escapeHtml(message.payload.replyTo.author || "Сообщение")}</strong>
         <span>${escapeHtml(message.payload.replyTo.preview || "")}</span>
       `;
-      bubble.append(reply);
+      bubbleInner.append(reply);
     }
+    const messageMain = document.createElement("div");
+    messageMain.className = "messageMain";
     const content = document.createElement("div");
     content.className = "messageContent";
-    let metaInsideContent = false;
+    const filePayload = message.payload.file;
+    const isPreviewMedia = message.payload.type === "file"
+      && filePayload?.dataUrl
+      && privacySettings().media.previewMedia
+      && (isImageFile(filePayload) || isVideoFile(filePayload));
     if (message.payload.type === "voice" && message.payload.voice?.dataUrl) {
       const voice = message.payload.voice;
       const duration = voice.duration || 0;
@@ -4717,7 +4919,6 @@ function renderActiveChat(options = {}) {
       });
     } else if (message.payload.type === "file" && message.payload.file?.dataUrl) {
       const file = message.payload.file;
-      const isPreviewMedia = privacySettings().media.previewMedia && (isImageFile(file) || isVideoFile(file));
       if (isPreviewMedia) {
         const caption = message.payload.text || "";
         const upload = message.payload.upload;
@@ -4725,6 +4926,9 @@ function renderActiveChat(options = {}) {
         content.classList.add("imageMessage");
         content.classList.toggle("videoMessage", isVideoFile(file));
         content.classList.toggle("uploadingMedia", Boolean(upload && upload.status !== "sent"));
+        bubble.classList.add("bubble--media");
+        messageMain.classList.add("messageMain--media");
+        messageMain.classList.toggle("messageMain--caption", Boolean(caption));
         const previewTag = upload ? "div" : "button";
         content.innerHTML = `
           <${previewTag} class="imagePreviewButton" ${upload ? "" : `type="button" title="${isVideoFile(file) ? "Открыть видео" : "Открыть изображение"}"`}>
@@ -4736,10 +4940,8 @@ function renderActiveChat(options = {}) {
                 : `<img src="${escapeHtml(file.dataUrl)}" alt="${escapeHtml(file.name || "Изображение")}" loading="lazy" />`
             }
             ${caption ? `<span class="imageCaption">${escapeHtml(caption)}</span>` : ""}
-            <time class="messageTime imageMessageTime"><span>${timeOnly(message.created_at)}${message.payload.edited ? " · изменено" : ""}</span>${readReceiptHtml(message)}</time>
           </${previewTag}>
         `;
-        metaInsideContent = true;
         if (!upload) {
           content.querySelector(".imagePreviewButton").addEventListener("click", () => openMediaViewer(file));
         }
@@ -4779,14 +4981,24 @@ function renderActiveChat(options = {}) {
       content.textContent = message.payload.text || "";
     }
     const meta = document.createElement("time");
-    meta.className = "messageTime";
+    meta.className = "messageMeta";
     meta.innerHTML = `<span>${timeOnly(message.created_at)}${message.payload.edited ? " · изменено" : ""}</span>${readReceiptHtml(message)}`;
-    if (metaInsideContent) {
-      bubble.append(content);
+    const reactionsHtml = renderMessageReactions(message);
+    if (reactionsHtml) {
+      const bottom = document.createElement("div");
+      bottom.className = "messageBottom";
+      bottom.insertAdjacentHTML("beforeend", reactionsHtml);
+      if (isPreviewMedia) {
+        messageMain.append(content, meta, bottom);
+      } else {
+        messageMain.classList.add("messageMain--with-reactions");
+        bottom.append(meta);
+        messageMain.append(content, bottom);
+      }
     } else {
-      bubble.append(content, meta);
+      messageMain.append(content, meta);
     }
-    bubble.insertAdjacentHTML("beforeend", renderMessageReactions(message));
+    bubbleInner.append(messageMain);
     currentGroup.append(bubble);
   }
 
@@ -4883,6 +5095,10 @@ els.logoutButton.addEventListener("click", () => {
 });
 
 els.messageContextMenu.addEventListener("click", async (event) => {
+  if (event.target === els.messageContextMenu && els.messageContextMenu.classList.contains("mobileSheet")) {
+    hideMessageContextMenu();
+    return;
+  }
   const reactionButton = event.target.closest("[data-reaction]");
   if (reactionButton && contextMessage) {
     const message = contextMessage;
@@ -5063,7 +5279,9 @@ pinConfirmPanel.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("click", (event) => {
-  if (!els.messageContextMenu.contains(event.target)) {
+  if (suppressMessageContextDismissal) {
+    suppressMessageContextDismissal = false;
+  } else if (!els.messageContextMenu.contains(event.target)) {
     hideMessageContextMenu();
   }
   if (!chatContextMenu.contains(event.target)) {

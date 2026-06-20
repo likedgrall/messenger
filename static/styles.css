@@ -939,6 +939,10 @@ textarea:focus {
   transform: scale(0.96);
 }
 
+.chatHeaderBackButton {
+  display: none;
+}
+
 .pinnedPanel {
   position: absolute;
   top: var(--chat-header-height);
@@ -1395,10 +1399,7 @@ textarea:focus {
   overflow: visible;
   width: fit-content;
   max-width: 100%;
-  display: inline-grid;
-  grid-template-columns: minmax(0, auto) auto;
-  gap: calc(12px * var(--message-scale));
-  align-items: end;
+  display: block;
   padding: calc(10px * var(--message-scale)) calc(13px * var(--message-scale));
   border-radius: 14px 14px 14px 5px;
   border: 0;
@@ -1435,6 +1436,13 @@ textarea:focus {
   z-index: 1;
 }
 
+.bubbleInner {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .messageGroup.in .bubble::after {
   left: -13px;
   background-position: left bottom;
@@ -1450,7 +1458,6 @@ textarea:focus {
 }
 
 .replyInMessage {
-  grid-column: 1 / -1;
   min-width: 180px;
   padding: 7px 9px;
   border-left: 3px solid rgba(var(--accent-rgb), 0.72);
@@ -1512,7 +1519,7 @@ textarea:focus {
   background: linear-gradient(135deg, rgba(244, 202, 71, 0.82), rgba(196, 139, 20, 0.76));
 }
 
-.bubble.searchTarget:has(.imageMessage)::before {
+.bubble.searchTarget.bubble--media::before {
   display: block;
   z-index: 2;
   inset: -2px;
@@ -1653,8 +1660,23 @@ textarea:focus {
 }
 
 .messageGroup.out .messageContent,
-.messageGroup.out .messageTime {
+.messageGroup.out .messageMeta {
   color: white;
+}
+
+.messageMain {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: calc(12px * var(--message-scale));
+}
+
+.messageMain--with-reactions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
 }
 
 .messageContent {
@@ -1674,29 +1696,35 @@ textarea:focus {
   white-space: normal;
 }
 
-.bubble:has(.voiceMessage),
-.bubble:has(.fileMessage) {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-
-.bubble:has(.imageMessage) {
+.bubble--media {
   padding: 0;
-  gap: 0;
-  display: block;
   background: transparent;
 }
 
-.bubble:has(.imageMessage)::before {
+.bubble--media::before {
   display: none;
 }
 
-.bubble:has(.imageMessage)::after {
+.bubble--media::after {
   z-index: 0;
   background: var(--bubble-bg);
 }
 
+.bubble--media .bubbleInner {
+  gap: 0;
+}
+
+.bubble--media .replyInMessage {
+  margin: 8px 8px 0;
+}
+
+.messageMain--media {
+  position: relative;
+  display: block;
+  width: fit-content;
+}
+
 .messageReactions {
-  grid-column: 1 / -1;
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
@@ -1713,22 +1741,25 @@ textarea:focus {
   animation: reactionsBlockCollapse 0.32s cubic-bezier(0.7, 0, 0.84, 0) both;
 }
 
-.bubble:has(.messageReactions):not(:has(.imageMessage)) {
-  row-gap: 6px;
+.messageBottom {
+  min-width: 0;
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 10px;
 }
 
-.bubble:has(.messageReactions):not(:has(.imageMessage)) .messageTime {
-  grid-column: 2;
-  grid-row: 2;
-  align-self: end;
-  justify-self: end;
+.messageBottom .messageReactions {
+  min-width: 0;
+  margin: 0;
 }
 
-.bubble:has(.messageReactions):not(:has(.imageMessage)) .messageReactions {
-  grid-column: 1;
-  grid-row: 2;
-  align-self: end;
-  margin-top: 0;
+.messageBottom .messageMeta {
+  flex: 0 0 auto;
+}
+
+.bubble--media .messageBottom {
+  margin: 6px 8px 8px;
 }
 
 .messageReaction {
@@ -2229,7 +2260,7 @@ textarea:focus {
   color: rgba(255, 255, 255, 0.88);
 }
 
-.imageMessageTime {
+.messageMain--media .messageMeta {
   position: absolute;
   right: 8px;
   bottom: 8px;
@@ -2247,13 +2278,13 @@ textarea:focus {
   transition: opacity 0.16s ease, transform 0.16s ease;
 }
 
-.imagePreviewButton:hover .imageMessageTime,
-.imagePreviewButton:focus-visible .imageMessageTime {
+.messageMain--media:hover .messageMeta,
+.messageMain--media:focus-within .messageMeta {
   opacity: 1;
   transform: translateY(0);
 }
 
-.imagePreviewButton:has(.imageCaption) .imageMessageTime {
+.messageMain--caption .messageMeta {
   bottom: 34px;
 }
 
@@ -2407,13 +2438,14 @@ textarea:focus {
   background: rgba(255, 255, 255, 0.18);
 }
 
-.messageTime {
+.messageMeta {
   color: var(--muted);
   font-size: calc(12px * var(--message-scale));
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--message-scale));
+  min-width: max-content;
 }
 
 .readReceipt {
@@ -4393,6 +4425,10 @@ textarea:focus {
   transform-origin: top left;
 }
 
+.messageContextSheet {
+  display: contents;
+}
+
 .messageContextMenu.isAppearing,
 .chatContextMenu.isAppearing {
   animation: contextMenuIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) both;
@@ -4425,6 +4461,26 @@ textarea:focus {
     opacity: 0;
     transform: translateY(3px) scale(0.97);
   }
+}
+
+@keyframes mobileContextBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes mobileContextBackdropOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes mobileContextSheetIn {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+
+@keyframes mobileContextSheetOut {
+  from { transform: translateY(0); }
+  to { transform: translateY(100%); }
 }
 
 .reactionMenu {
@@ -4714,23 +4770,101 @@ textarea:focus {
     height: 100vh;
     height: 100dvh;
     min-height: 0;
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
+    display: block;
+    overflow: hidden;
+  }
+
+  .sidebar,
+  .chat {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
   }
 
   .sidebar {
-    max-height: 42vh;
+    z-index: 3;
+    max-height: none;
     overflow: hidden;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
+    padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    border: 0;
+    transform: translateX(0);
+    transition: opacity 0.24s ease, transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .chatList {
+    margin-left: -14px;
+    margin-right: -14px;
     min-height: 0;
   }
 
   .chat {
+    z-index: 4;
     min-height: 0;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(100%);
+    transition: opacity 0.22s ease, transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), filter 0.18s ease;
+  }
+
+  .chat.mobileContextBlurred {
+    filter: blur(7px) brightness(0.7);
+  }
+
+  .messenger.mobileChatOpen .sidebar {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-12%);
+  }
+
+  .messenger.mobileChatOpen .chat {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(0);
+  }
+
+  .chatItem {
+    min-height: max(68px, calc(68px * var(--message-scale)));
+    padding-left: 16px;
+    padding-right: 16px;
+    column-gap: 12px;
+  }
+
+  .chatItem strong {
+    font-size: clamp(15px, 4vw, 17px);
+  }
+
+  .chatPreviewText {
+    font-size: clamp(13px, 3.5vw, 14px);
+  }
+
+  .chatUnreadBadge {
+    min-width: 21px;
+    height: 21px;
+    font-size: 11px;
+  }
+
+  .avatarSmall {
+    width: 42px;
+    height: 42px;
+  }
+
+  .chatHeaderBackButton {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    flex: 0 0 auto;
+    background: rgba(var(--accent-rgb), 0.14);
+    color: var(--text);
+  }
+
+  .chatHeaderBackButton:active {
+    transform: scale(0.94);
   }
 
   .pinnedPanel {
@@ -4747,17 +4881,161 @@ textarea:focus {
 
   .composer {
     grid-template-columns: auto 1fr auto auto;
+    padding: 10px 12px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .composer textarea {
+    font-size: 16px;
+  }
+
+  .messages {
+    padding: calc(16px + var(--chat-overlays-height)) 14px 16px;
+  }
+
+  .bubble:not(.bubble--media) {
+    padding: calc(8px * var(--message-scale)) calc(10px * var(--message-scale));
+  }
+
+  .messageContent {
+    font-size: calc(16px * var(--message-scale));
+    line-height: 1.4;
   }
 
   .chatHeader {
-    padding: 14px 14px;
+    min-height: 70px;
+    padding: 12px 14px;
     gap: 10px;
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+  }
+
+  .chatHeaderIdentity {
+    display: contents;
+  }
+
+  .chatHeaderIdentity > div {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+    text-align: center;
+  }
+
+  .chatHeaderIdentity > .avatarWrap {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .chatHeader .avatarHeader {
+    width: 42px;
+    height: 42px;
+  }
+
+  .chatHeader h2 {
+    font-size: clamp(17px, 4.8vw, 20px);
+  }
+
+  .chatHeader p {
+    font-size: 13px;
   }
 
   .chatHeaderSearchButton {
-    width: 40px;
-    height: 40px;
-    min-height: 40px;
+    display: none;
+  }
+
+  .bubble {
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+
+  .messageContextMenu.mobileSheet {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    display: grid;
+    align-items: end;
+    transform-origin: center;
+  }
+
+  .messageContextMenu.mobileSheet::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: rgba(2, 7, 15, 0.46);
+  }
+
+  .messageContextMenu.mobileSheet .messageContextSheet {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    gap: 4px;
+    padding: 12px 12px max(16px, env(safe-area-inset-bottom));
+    border: 1px solid var(--line);
+    border-bottom: 0;
+    border-radius: 22px 22px 0 0;
+    background: rgba(11, 21, 36, 0.98);
+    box-shadow: 0 -16px 44px rgba(0, 0, 0, 0.26);
+  }
+
+  .mobileContextMessagePreview {
+    position: absolute !important;
+    left: var(--context-preview-left);
+    top: var(--context-preview-top);
+    z-index: 1;
+    width: var(--context-preview-width) !important;
+    margin: 0 !important;
+    pointer-events: none;
+  }
+
+  .messageContextMenu.mobileSheet.isAppearing {
+    animation: none;
+  }
+
+  .messageContextMenu.mobileSheet.isHiding {
+    animation: none;
+  }
+
+  .messageContextMenu.mobileSheet.isAppearing::before {
+    animation: mobileContextBackdropIn 0.18s ease-out both;
+  }
+
+  .messageContextMenu.mobileSheet.isHiding::before {
+    animation: mobileContextBackdropOut 0.16s ease-in both;
+  }
+
+  .messageContextMenu.mobileSheet.isAppearing .messageContextSheet {
+    animation: mobileContextSheetIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) 0.08s both;
+  }
+
+  .messageContextMenu.mobileSheet.isHiding .messageContextSheet {
+    animation: mobileContextSheetOut 0.16s ease-in both;
+  }
+
+  .messageContextMenu.mobileSheet button {
+    min-height: 46px;
+    padding: 0 14px;
+    border-radius: 12px;
+    font-size: 16px;
+  }
+
+  .messageContextMenu.mobileSheet .reactionMenu {
+    gap: 6px;
+    padding: 6px;
+    margin-bottom: 2px;
+    border-radius: 14px;
+  }
+
+  .messageContextMenu.mobileSheet .reactionMenu button {
+    min-height: 44px;
+    border-radius: 10px;
+    font-size: 23px;
   }
 
   .chatSearchPanel {
