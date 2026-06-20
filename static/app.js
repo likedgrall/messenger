@@ -258,6 +258,11 @@ let messageLongPressStart = null;
 let messageLongPressTriggered = false;
 let suppressMessageContextDismissal = false;
 let mobileContextMessagePreview = null;
+let chatLongPressTimer = null;
+let chatLongPressStart = null;
+let chatLongPressTriggered = false;
+let suppressChatContextDismissal = false;
+let ignoreNextChatItemClick = false;
 const chatSearch = {
   active: false,
   query: "",
@@ -411,9 +416,15 @@ chatContextMenu.className = "chatContextMenu hidden";
 chatContextMenu.innerHTML = `
   <button type="button" data-action="pin-chat"><i class="fa-solid fa-thumbtack"></i><span>Закрепить чат</span></button>
   <button type="button" data-action="delete-chat-self"><i class="fa-solid fa-eye-slash"></i><span>Удалить чат у себя</span></button>
-  <button type="button" data-action="delete-chat-all"><i class="fa-solid fa-trash"></i><span>Удалить чат у обоих</span></button>
+  <button class="dangerChatAction" type="button" data-action="delete-chat-all"><i class="fa-solid fa-trash"></i><span>Удалить чат у обоих</span></button>
 `;
 document.body.append(chatContextMenu);
+const chatContextSheet = document.createElement("div");
+chatContextSheet.className = "chatContextSheet";
+while (chatContextMenu.firstChild) {
+  chatContextSheet.append(chatContextMenu.firstChild);
+}
+chatContextMenu.append(chatContextSheet);
 
 function getNotificationAudio() {
   if (!notificationAudio) {
@@ -1052,18 +1063,25 @@ function setMobileContextTarget(messageId) {
 
 function hideChatContextMenu() {
   if (chatContextMenu.classList.contains("hidden")) {
+    els.messengerPanel.classList.remove("mobileChatContextBlurred");
     contextChat = null;
     return;
   }
-  hideAnimatedElement(chatContextMenu, 140, "isHiding", () => {
+  const closeDuration = chatContextMenu.classList.contains("mobileSheet") ? 180 : 140;
+  hideAnimatedElement(chatContextMenu, closeDuration, "isHiding", () => {
+    chatContextMenu.classList.remove("mobileSheet");
+    els.messengerPanel.classList.remove("mobileChatContextBlurred");
     contextChat = null;
   });
 }
 
-function showChatContextMenu(event, chat) {
+function showChatContextMenu(event, chat, options = {}) {
   event.preventDefault();
   hideMessageContextMenu();
   contextChat = chat;
+  const mobileSheet = Boolean(options.mobileSheet && mobileLayoutQuery.matches);
+  chatContextMenu.classList.toggle("mobileSheet", mobileSheet);
+  els.messengerPanel.classList.toggle("mobileChatContextBlurred", mobileSheet);
   const pinButton = chatContextMenu.querySelector('[data-action="pin-chat"], [data-action="unpin-chat"]');
   if (pinButton) {
     const pinned = Boolean(chat.pinnedAt);
@@ -1071,11 +1089,57 @@ function showChatContextMenu(event, chat) {
     pinButton.querySelector("span").textContent = pinned ? "Открепить чат" : "Закрепить чат";
   }
   showAnimatedElement(chatContextMenu);
+  if (mobileSheet) {
+    chatContextMenu.style.left = "0";
+    chatContextMenu.style.top = "0";
+    return;
+  }
   const rect = chatContextMenu.getBoundingClientRect();
   const x = Math.min(event.clientX, window.innerWidth - rect.width - 8);
   const y = Math.min(event.clientY, window.innerHeight - rect.height - 8);
   chatContextMenu.style.left = `${Math.max(8, x)}px`;
   chatContextMenu.style.top = `${Math.max(8, y)}px`;
+}
+
+function clearChatLongPress() {
+  if (chatLongPressTimer) {
+    window.clearTimeout(chatLongPressTimer);
+    chatLongPressTimer = null;
+  }
+  chatLongPressStart = null;
+}
+
+function bindMobileChatLongPress(chatItem, chat) {
+  chatItem.addEventListener("pointerdown", (event) => {
+    if (!mobileLayoutQuery.matches || event.pointerType === "mouse" || event.button !== 0) return;
+    clearChatLongPress();
+    chatLongPressTriggered = false;
+    chatLongPressStart = { x: event.clientX, y: event.clientY };
+    chatLongPressTimer = window.setTimeout(() => {
+      chatLongPressTimer = null;
+      chatLongPressTriggered = true;
+      ignoreNextChatItemClick = true;
+      suppressChatContextDismissal = true;
+      showChatContextMenu(event, chat, { mobileSheet: true });
+    }, 500);
+  });
+  chatItem.addEventListener("pointermove", (event) => {
+    if (!chatLongPressStart) return;
+    if (Math.hypot(event.clientX - chatLongPressStart.x, event.clientY - chatLongPressStart.y) > 12) {
+      clearChatLongPress();
+    }
+  });
+  chatItem.addEventListener("pointerup", () => {
+    clearChatLongPress();
+    if (!chatLongPressTriggered) return;
+    chatLongPressTriggered = false;
+  });
+  chatItem.addEventListener("pointercancel", () => {
+    clearChatLongPress();
+    chatLongPressTriggered = false;
+    ignoreNextChatItemClick = false;
+    suppressChatContextDismissal = false;
+  });
 }
 
 function selectedMessages() {
@@ -2138,6 +2202,17 @@ function readReceiptHtml(message) {
   const stableRead = isRead || previousState === "read";
   return `
     <span class="readReceipt ${stableRead ? "read" : ""} ${shouldAnimate ? "justRead" : ""}" title="${stableRead ? "Прочитано" : "Отправлено"}" aria-label="${stableRead ? "Прочитано" : "Отправлено"}">
+      <span class="checkMark checkFirst"></span>
+      <span class="checkMark checkSecond"></span>
+    </span>
+  `;
+}
+
+function chatListReadReceiptHtml(message) {
+  if (message?.direction !== "out") return "";
+  const isRead = Boolean(message.read_at);
+  return `
+    <span class="readReceipt ${isRead ? "read" : ""}" aria-label="${isRead ? "Прочитано" : "Отправлено"}">
       <span class="checkMark checkFirst"></span>
       <span class="checkMark checkSecond"></span>
     </span>
@@ -4681,12 +4756,17 @@ function renderChatList() {
 
   for (const chat of chats) {
     const unreadCount = unreadCountForChat(chat.userId);
+    const latestMessage = state.messages
+      .filter((message) => message.peer_id === chat.userId)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    const latestAt = latestMessage?.created_at || chat.lastAt;
     const button = document.createElement("button");
     button.type = "button";
-    button.className = `chatItem ${chat.userId === state.activeChatId ? "active" : ""}`;
+    button.className = `chatItem ${chat.userId === state.activeChatId ? "active" : ""} ${chat.pinnedAt ? "pinned" : ""}`;
     button.innerHTML = `
       ${avatarHtml(chat.avatar, "avatarSmall", chat.avatarShape, chat.presenceMode)}
       <strong>${escapeHtml(chatTitle(chat))}</strong>
+      ${latestAt ? `<span class="chatLastMeta">${chatListReadReceiptHtml(latestMessage)}<time>${timeOnly(latestAt)}</time></span>` : ""}
       <span class="chatPreviewLine">
         <span class="chatPreviewText">${chat.lastText ? escapeHtml(chat.lastText) : "Чат открыт"}</span>
       </span>
@@ -4694,7 +4774,12 @@ function renderChatList() {
       ${chat.pinnedAt ? '<span class="chatPinnedIcon" aria-hidden="true"><i class="fa-solid fa-thumbtack"></i></span>' : ""}
     `;
     button.addEventListener("contextmenu", (event) => showChatContextMenu(event, chat));
+    bindMobileChatLongPress(button, chat);
     button.addEventListener("click", async () => {
+      if (ignoreNextChatItemClick) {
+        ignoreNextChatItemClick = false;
+        return;
+      }
       hideChatContextMenu();
       if (state.activeChatId !== chat.userId) {
         closeChatSearch({ render: false });
@@ -5162,6 +5247,10 @@ els.messageContextMenu.addEventListener("click", async (event) => {
 });
 
 chatContextMenu.addEventListener("click", async (event) => {
+  if (event.target === chatContextMenu && chatContextMenu.classList.contains("mobileSheet")) {
+    hideChatContextMenu();
+    return;
+  }
   const button = event.target.closest("button");
   if (!button || !contextChat) return;
   const chat = contextChat;
@@ -5284,7 +5373,9 @@ document.addEventListener("click", (event) => {
   } else if (!els.messageContextMenu.contains(event.target)) {
     hideMessageContextMenu();
   }
-  if (!chatContextMenu.contains(event.target)) {
+  if (suppressChatContextDismissal) {
+    suppressChatContextDismissal = false;
+  } else if (!chatContextMenu.contains(event.target)) {
     hideChatContextMenu();
   }
   if (chatSearch.filtersOpen && !chatSearchPanel.contains(event.target) && !chatSearchFiltersPopover.contains(event.target)) {

@@ -677,10 +677,14 @@ textarea:focus {
   border-bottom: 1px solid var(--line);
   border-radius: 0;
   background: transparent;
-  min-height: calc(62px * var(--message-scale));
+  min-height: calc(68px * var(--message-scale));
   padding-left: calc(18px * var(--message-scale));
   padding-right: calc(18px * var(--message-scale));
+  column-gap: 12px;
+  row-gap: 1px;
   overflow: hidden;
+  -webkit-touch-callout: none;
+  user-select: none;
   transition: background 0.3s ease, color 0.3s ease;
 }
 
@@ -714,7 +718,13 @@ textarea:focus {
 .chatItem strong {
   grid-column: 2;
   color: var(--text);
-  font-size: calc(15px * var(--message-scale));
+  font-size: calc(16px * var(--message-scale));
+  line-height: 1.2;
+}
+
+.chatItem .avatarSmall {
+  width: 42px;
+  height: 42px;
 }
 
 .chatItem.active strong {
@@ -737,7 +747,8 @@ textarea:focus {
 
 .chatPinnedIcon {
   position: absolute;
-  top: 9px;
+  top: auto;
+  bottom: 10px;
   right: 12px;
   z-index: 2;
   width: 18px;
@@ -757,15 +768,37 @@ textarea:focus {
   min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   overflow: hidden;
 }
 
-.chatUnreadBadge {
+.chatLastMeta {
   grid-column: 3;
-  grid-row: 1 / span 2;
-  align-self: center;
+  grid-row: 1;
+  align-self: start;
   justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  padding-top: 4px;
+}
+
+.chatLastMeta .readReceipt {
+  width: 18px;
+  height: 12px;
+  flex-basis: 18px;
+  transform: scale(0.86);
+  transform-origin: right center;
+}
+
+.chatUnreadBadge {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
@@ -778,6 +811,10 @@ textarea:focus {
   font-size: 11px;
   font-weight: 800;
   line-height: 1;
+}
+
+.chatItem.pinned .chatUnreadBadge {
+  right: 40px;
 }
 
 .chatList {
@@ -4429,6 +4466,10 @@ textarea:focus {
   display: contents;
 }
 
+.chatContextSheet {
+  display: contents;
+}
+
 .messageContextMenu.isAppearing,
 .chatContextMenu.isAppearing {
   animation: contextMenuIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) both;
@@ -4534,6 +4575,18 @@ textarea:focus {
 .contextPinIcon {
   justify-self: center;
   color: var(--muted);
+}
+
+.chatContextMenu .dangerChatAction {
+  color: #fecaca;
+}
+
+.chatContextMenu .dangerChatAction i {
+  color: #fb7185;
+}
+
+.chatContextMenu .dangerChatAction:hover {
+  background: rgba(244, 63, 94, 0.16);
 }
 
 .contextPinIcon {
@@ -4772,6 +4825,11 @@ textarea:focus {
     min-height: 0;
     display: block;
     overflow: hidden;
+    transition: filter 0.18s ease;
+  }
+
+  .messenger.mobileChatContextBlurred {
+    filter: blur(7px) brightness(0.7);
   }
 
   .sidebar,
@@ -4976,9 +5034,9 @@ textarea:focus {
     z-index: 2;
     display: grid;
     gap: 4px;
-    padding: 12px 12px max(16px, env(safe-area-inset-bottom));
+    margin-bottom: 0;
+    padding: 12px 12px max(20px, calc(env(safe-area-inset-bottom) + 12px));
     border: 1px solid var(--line);
-    border-bottom: 0;
     border-radius: 22px 22px 0 0;
     background: rgba(11, 21, 36, 0.98);
     box-shadow: 0 -16px 44px rgba(0, 0, 0, 0.26);
@@ -5036,6 +5094,75 @@ textarea:focus {
     min-height: 44px;
     border-radius: 10px;
     font-size: 23px;
+  }
+
+  .chatContextMenu.mobileSheet {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    display: grid;
+    align-items: end;
+    transform-origin: center;
+  }
+
+  .chatContextMenu.mobileSheet::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: rgba(2, 7, 15, 0.46);
+  }
+
+  .chatContextMenu.mobileSheet .chatContextSheet {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    gap: 4px;
+    margin-bottom: 0;
+    padding: 12px 12px max(20px, calc(env(safe-area-inset-bottom) + 12px));
+    border: 1px solid var(--line);
+    border-radius: 22px 22px 0 0;
+    background: rgba(11, 21, 36, 0.98);
+    box-shadow: 0 -16px 44px rgba(0, 0, 0, 0.26);
+  }
+
+  .chatContextMenu.mobileSheet.isAppearing,
+  .chatContextMenu.mobileSheet.isHiding {
+    animation: none;
+  }
+
+  .chatContextMenu.mobileSheet.isAppearing::before {
+    animation: mobileContextBackdropIn 0.18s ease-out both;
+  }
+
+  .chatContextMenu.mobileSheet.isHiding::before {
+    animation: mobileContextBackdropOut 0.16s ease-in both;
+  }
+
+  .chatContextMenu.mobileSheet.isAppearing .chatContextSheet {
+    animation: mobileContextSheetIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .chatContextMenu.mobileSheet.isHiding .chatContextSheet {
+    animation: mobileContextSheetOut 0.16s ease-in both;
+  }
+
+  .chatContextMenu.mobileSheet button {
+    min-height: 46px;
+    padding: 0 14px;
+    border-radius: 12px;
+    font-size: 16px;
+  }
+
+  .chatContextMenu.mobileSheet .dangerChatAction {
+    background: rgba(244, 63, 94, 0.1);
+    color: #fecaca;
   }
 
   .chatSearchPanel {
