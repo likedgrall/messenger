@@ -430,19 +430,11 @@ textarea:focus {
 
 .chat::before {
   z-index: 0;
-  background-image:
-    var(--theme-background),
-    var(--theme-background),
-    var(--theme-background),
-    var(--theme-background);
+  background-image: var(--theme-background);
   background-color: var(--bg);
-  background-size: var(--chat-bg-tile-width) var(--chat-bg-tile-height);
+  background-size: var(--chat-bg-size) var(--chat-bg-size);
   background-repeat: no-repeat;
-  background-position:
-    left top,
-    right top,
-    left bottom,
-    right bottom;
+  background-position: center;
   filter: saturate(0.82) brightness(0.68);
 }
 
@@ -875,9 +867,8 @@ textarea:focus {
   --chat-header-height: 78px;
   --chat-overlays-height: 0px;
   --pinned-panel-height: 58px;
-  --chat-bg-min-tile-size: 520px;
-  --chat-bg-tile-width: max(calc(50% + 3px), var(--chat-bg-min-tile-size));
-  --chat-bg-tile-height: max(calc(50% + 3px), var(--chat-bg-min-tile-size));
+  --chat-bg-min-size: 1040px;
+  --chat-bg-size: max(100%, var(--chat-bg-min-size));
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   background: transparent;
@@ -894,16 +885,58 @@ textarea:focus {
   background: rgba(9, 20, 34, 0.68);
 }
 
+.chatHeaderIdentity {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.chatHeaderIdentity > div {
+  min-width: 0;
+}
+
 .chatHeader.clickable {
   cursor: pointer;
 }
 
 .chatHeader h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 22px;
 }
 
 .chatHeader p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin-bottom: 0;
+}
+
+.chatHeaderSearchButton {
+  width: 42px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  background: rgba(var(--accent-rgb), 0.15);
+  color: rgba(255, 255, 255, 0.9);
+  transition: background 0.18s ease, transform 0.18s ease, color 0.18s ease;
+}
+
+.chatHeaderSearchButton:hover,
+.chatHeaderSearchButton.active {
+  background: rgba(var(--accent-rgb), 0.24);
+  color: white;
+}
+
+.chatHeaderSearchButton:active {
+  transform: scale(0.96);
 }
 
 .pinnedPanel {
@@ -1468,6 +1501,24 @@ textarea:focus {
 
 .bubble.pinnedTarget::before {
   animation: pinnedHighlight 1s ease-out;
+}
+
+.bubble.searchTarget::before {
+  background: linear-gradient(135deg, rgba(244, 202, 71, 0.82), rgba(196, 139, 20, 0.76));
+  box-shadow: 0 0 0 2px rgba(255, 220, 100, 0.48), 0 10px 24px rgba(206, 158, 30, 0.26);
+}
+
+.bubble.searchTarget::after {
+  background: linear-gradient(135deg, rgba(244, 202, 71, 0.82), rgba(196, 139, 20, 0.76));
+}
+
+.bubble.searchTarget:has(.imageMessage)::before {
+  display: block;
+  z-index: 2;
+  inset: -2px;
+  background: transparent;
+  box-shadow: 0 0 0 2px rgba(255, 220, 100, 0.82), 0 10px 24px rgba(206, 158, 30, 0.3);
+  pointer-events: none;
 }
 
 .bubble.selectable {
@@ -2451,6 +2502,325 @@ textarea:focus {
   border-top: 1px solid var(--line);
   background: rgba(9, 20, 34, 0.68);
   align-items: end;
+}
+
+.chatSearchMode .composerNotice {
+  display: none !important;
+}
+
+.chatSearchPanel {
+  position: relative;
+  min-height: 74px;
+  padding: 12px 18px 18px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: 38px auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  justify-content: stretch;
+  background: rgba(9, 20, 34, 0.72);
+  backdrop-filter: blur(12px);
+}
+
+.chatSearchBox {
+  grid-column: 3;
+  min-width: 0;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid rgba(80, 106, 139, 0.55);
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(5, 12, 23, 0.52);
+  color: var(--muted);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.chatSearchBox:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.68);
+  background: rgba(5, 12, 23, 0.68);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+}
+
+.chatSearchBox input {
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  outline: none;
+}
+
+.chatSearchBox input:focus {
+  box-shadow: none;
+}
+
+.chatSearchFilterButton {
+  grid-column: 1;
+  grid-row: 1;
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  box-shadow: none;
+  backdrop-filter: none;
+  transition: color 0.16s ease, transform 0.16s ease;
+}
+
+.chatSearchFilterButton:hover,
+.chatSearchFilterButton.active {
+  background: transparent;
+  color: rgba(var(--accent-rgb), 1);
+  transform: scale(1.06);
+}
+
+.chatSearchNavigation {
+  grid-column: 2;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chatSearchCounter {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.chatSearchFiltersPopover {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(5px);
+  animation: modalBackdropIn 0.18s ease-out;
+}
+
+.chatSearchFiltersDialog {
+  position: relative;
+  width: min(100%, 330px);
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(10, 18, 31, 0.98);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+  display: grid;
+  gap: 16px;
+  animation: modalSheetIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.chatSearchFiltersDialog h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+}
+
+.chatSearchFiltersDialog p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.chatSearchFilterField {
+  display: grid;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.chatSearchFilterField select,
+.chatSearchFilterField input {
+  width: 100%;
+  min-height: 40px;
+  padding: 0 11px;
+  border: 1px solid rgba(80, 106, 139, 0.55);
+  border-radius: 10px;
+  background: rgba(4, 10, 20, 0.72);
+  color: var(--text);
+  outline: none;
+}
+
+.chatSearchFilterField select:focus,
+.chatSearchFilterField input:focus {
+  border-color: rgba(var(--accent-rgb), 0.72);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14);
+}
+
+.chatSearchDateRange {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.chatSearchFilterTypes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.chatSearchFilterTypes button {
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid rgba(95, 119, 151, 0.4);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.chatSearchFilterTypes button:hover,
+.chatSearchFilterTypes button.active {
+  border-color: rgba(var(--accent-rgb), 0.56);
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--text);
+}
+
+.chatSearchFilterActions {
+  display: flex;
+  justify-content: end;
+  gap: 9px;
+}
+
+.chatSearchFilterActions button {
+  min-height: 38px;
+  padding: 0 14px;
+}
+
+.chatSearchStepButton {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+}
+
+.chatSearchStepButton:not(:disabled):hover {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--text);
+}
+
+.chatSearchStepButton:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.chatSearchFiltersClose {
+  top: 9px;
+  right: 9px;
+}
+
+.chatSearchFiltersPopover.hidden {
+  display: none;
+}
+
+.chatSearchFiltersPopover .modalClose {
+  color: var(--muted);
+}
+
+.chatSearchFiltersPopover .modalClose:hover {
+  color: var(--text);
+}
+
+.chatSearchFiltersPopover .hidden {
+  display: none;
+}
+
+.chatSearchFiltersDialog .secondary {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.chatSearchFiltersDialog .secondary:hover {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.chatSearchFiltersDialog .chatSearchFilterActions button:last-child {
+  background: rgba(var(--accent-rgb), 0.82);
+  color: white;
+}
+
+.chatSearchFiltersDialog .chatSearchFilterActions button:last-child:hover {
+  background: rgba(var(--accent-rgb), 0.98);
+}
+
+.chatSearchFiltersDialog .chatSearchFilterField span {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.versionUpdateNotice {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 100;
+  width: min(420px, calc(100vw - 32px));
+  padding: 13px 14px;
+  border: 1px solid rgba(var(--accent-rgb), 0.42);
+  border-radius: 16px;
+  background: rgba(10, 19, 33, 0.96);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(14px);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  animation: softPanelIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.versionUpdateNotice > i {
+  color: rgb(var(--accent-rgb));
+  font-size: 18px;
+}
+
+.versionUpdateNotice > div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.versionUpdateNotice strong {
+  color: var(--text);
+  font-size: 14px;
+}
+
+.versionUpdateNotice span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.versionUpdateNotice button {
+  min-height: 34px;
+  padding: 0 11px;
+  white-space: nowrap;
+}
+
+.versionUpdateNotice .secondary {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.chatSearchEmpty {
+  align-self: center;
+  justify-self: center;
 }
 
 .composerNotice {
@@ -4361,7 +4731,6 @@ textarea:focus {
 
   .chat {
     min-height: 0;
-    --chat-bg-min-tile-size: 520px;
   }
 
   .pinnedPanel {
@@ -4378,6 +4747,46 @@ textarea:focus {
 
   .composer {
     grid-template-columns: auto 1fr auto auto;
+  }
+
+  .chatHeader {
+    padding: 14px 14px;
+    gap: 10px;
+  }
+
+  .chatHeaderSearchButton {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .chatSearchPanel {
+    grid-template-columns: 38px minmax(0, 1fr);
+    padding: 10px 12px 14px;
+  }
+
+  .chatSearchNavigation {
+    grid-column: 2;
+    grid-row: 2;
+    padding-left: 0;
+  }
+
+  .chatSearchCounter {
+    max-width: 112px;
+  }
+
+  .chatSearchBox {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .chatSearchFilterButton {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .chatSearchFiltersDialog {
+    padding: 20px;
   }
 
   .chat > .status {

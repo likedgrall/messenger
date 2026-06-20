@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from threading import Lock
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_from_directory
 from flask_socketio import SocketIO, disconnect, emit, join_room, leave_room
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -44,6 +44,18 @@ def username_lookup_value(username: str) -> str:
 
 def now() -> int:
     return int(time.time())
+
+
+@app.after_request
+def apply_cache_headers(response):
+    """Keep the application shell fresh without disabling cache for media files."""
+    if request.path == "/version.json":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    elif request.path in {"/", "/static/app.js", "/static/styles.css", "/static/version-check.js"}:
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
 
 
 def json_dump(value) -> str:
@@ -629,6 +641,11 @@ def user_payload(user: sqlite3.Row) -> dict:
 @app.get("/")
 def index():
     return render_template("index.html")
+
+
+@app.get("/version.json")
+def version_file():
+    return send_from_directory(ROOT, "version.json", mimetype="application/json")
 
 
 @socketio.on("connect")

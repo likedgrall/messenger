@@ -93,6 +93,7 @@ const TYPING_SEND_INTERVAL_MS = 1200;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const FILE_UPLOAD_CHUNK_BYTES = 1024 * 1024;
 const MESSAGE_REACTIONS = ["❤️", "👍", "👎", "🔥", "😮"];
+const NOTIFICATION_SOUND_URL = "/static/sounds/notification.wav";
 
 const state = {
   token: null,
@@ -178,6 +179,7 @@ const els = {
   chatList: document.querySelector("#chatList"),
   chatHeader: document.querySelector("#chatHeader"),
   chatAvatar: document.querySelector("#chatAvatar"),
+  chat: document.querySelector(".chat"),
   composerNotice: document.querySelector("#composerNotice"),
   messageForm: document.querySelector("#messageForm"),
   messageText: document.querySelector("#messageText"),
@@ -249,6 +251,18 @@ let voiceWaveformLevels = [];
 let searchTimer = null;
 let draftFiles = [];
 const pendingUploads = new Map();
+const chatSearch = {
+  active: false,
+  query: "",
+  filtersOpen: false,
+  period: "all",
+  dateFrom: "",
+  dateTo: "",
+  type: "all",
+  currentMessageId: null,
+};
+let notificationAudio = null;
+let notificationSoundUnlocked = false;
 let profileDraft = null;
 let profileOpenSnapshot = null;
 const profileCrop = {
@@ -270,6 +284,71 @@ document.body.append(filePicker);
 const attachmentDraftPanel = document.createElement("div");
 attachmentDraftPanel.className = "attachmentDraftPanel hidden";
 els.messageForm.before(attachmentDraftPanel);
+
+const chatSearchPanel = document.createElement("div");
+chatSearchPanel.className = "chatSearchPanel hidden";
+chatSearchPanel.innerHTML = `
+  <div class="chatSearchNavigation">
+    <button class="chatSearchStepButton" id="chatSearchPreviousButton" type="button" title="Более новое сообщение" disabled><i class="fa-solid fa-chevron-up"></i></button>
+    <span class="chatSearchCounter" id="chatSearchCounter">Сообщений: 0</span>
+    <button class="chatSearchStepButton" id="chatSearchNextButton" type="button" title="Более старое сообщение" disabled><i class="fa-solid fa-chevron-down"></i></button>
+  </div>
+  <div class="chatSearchBox">
+    <i class="fa-solid fa-magnifying-glass"></i>
+    <input id="chatSearchInput" type="search" placeholder="Поиск по сообщениям" autocomplete="off" />
+  </div>
+  <button class="chatSearchFilterButton" id="chatSearchFilterButton" type="button" title="Фильтры поиска">
+    <i class="fa-solid fa-sliders"></i>
+  </button>
+  <div class="chatSearchFiltersPopover hidden" id="chatSearchFiltersPopover" role="dialog" aria-modal="true" aria-label="Фильтры поиска">
+    <section class="chatSearchFiltersDialog">
+      <button class="modalClose chatSearchFiltersClose" type="button" data-chat-search-filter-action="close" title="Закрыть"><i class="fa-solid fa-xmark"></i></button>
+      <div>
+        <h3>Фильтры поиска</h3>
+        <p>Уточните, какие сообщения искать.</p>
+      </div>
+      <label class="chatSearchFilterField">
+        <span>Период</span>
+        <select id="chatSearchPeriod">
+          <option value="all">За всё время</option>
+          <option value="today">Сегодня</option>
+          <option value="week">Последние 7 дней</option>
+          <option value="month">Последние 30 дней</option>
+          <option value="custom">Указать даты</option>
+        </select>
+      </label>
+      <div class="chatSearchDateRange hidden" id="chatSearchDateRange">
+        <label class="chatSearchFilterField"><span>С</span><input id="chatSearchDateFrom" type="date" /></label>
+        <label class="chatSearchFilterField"><span>По</span><input id="chatSearchDateTo" type="date" /></label>
+      </div>
+      <div class="chatSearchFilterTypes" aria-label="Тип сообщений">
+        <button type="button" data-chat-search-type="all" class="active">Все</button>
+        <button type="button" data-chat-search-type="media">Только медиа</button>
+        <button type="button" data-chat-search-type="files">Только файлы</button>
+        <button type="button" data-chat-search-type="links">Только ссылки</button>
+        <button type="button" data-chat-search-type="voice">Только голосовые</button>
+      </div>
+      <div class="chatSearchFilterActions">
+        <button class="secondary" type="button" data-chat-search-filter-action="reset">Сбросить</button>
+        <button type="button" data-chat-search-filter-action="apply">Показать</button>
+      </div>
+    </section>
+  </div>
+`;
+els.messageForm.before(chatSearchPanel);
+const chatSearchInput = chatSearchPanel.querySelector("#chatSearchInput");
+const chatSearchCounter = chatSearchPanel.querySelector("#chatSearchCounter");
+const chatSearchPreviousButton = chatSearchPanel.querySelector("#chatSearchPreviousButton");
+const chatSearchNextButton = chatSearchPanel.querySelector("#chatSearchNextButton");
+const chatSearchFilterButton = chatSearchPanel.querySelector("#chatSearchFilterButton");
+const chatSearchFiltersPopover = chatSearchPanel.querySelector("#chatSearchFiltersPopover");
+const chatSearchPeriod = chatSearchPanel.querySelector("#chatSearchPeriod");
+const chatSearchDateRange = chatSearchPanel.querySelector("#chatSearchDateRange");
+const chatSearchDateFrom = chatSearchPanel.querySelector("#chatSearchDateFrom");
+const chatSearchDateTo = chatSearchPanel.querySelector("#chatSearchDateTo");
+
+// The filter dialog must escape the chat's clipped layout and cover the messenger viewport.
+document.body.append(chatSearchFiltersPopover);
 
 const reactionMenu = document.createElement("div");
 reactionMenu.className = "reactionMenu";
@@ -323,6 +402,43 @@ chatContextMenu.innerHTML = `
 `;
 document.body.append(chatContextMenu);
 
+function getNotificationAudio() {
+  if (!notificationAudio) {
+    notificationAudio = new Audio(NOTIFICATION_SOUND_URL);
+    notificationAudio.preload = "auto";
+    notificationAudio.volume = 0.72;
+  }
+  return notificationAudio;
+}
+
+function unlockNotificationSound() {
+  if (notificationSoundUnlocked) return;
+  const audio = getNotificationAudio();
+  const wasMuted = audio.muted;
+  audio.muted = true;
+  audio.currentTime = 0;
+  audio.play()
+    .then(() => {
+      audio.pause();
+      audio.currentTime = 0;
+      audio.muted = wasMuted;
+      notificationSoundUnlocked = true;
+    })
+    .catch(() => {
+      audio.muted = wasMuted;
+    });
+}
+
+function playMessageNotification() {
+  const audio = getNotificationAudio();
+  audio.muted = false;
+  audio.currentTime = 0;
+  audio.play().catch(() => {});
+}
+
+document.addEventListener("pointerdown", unlockNotificationSound, { once: true, capture: true });
+document.addEventListener("keydown", unlockNotificationSound, { once: true, capture: true });
+
 const deleteConfirmPanel = document.createElement("div");
 deleteConfirmPanel.className = "deleteConfirmPanel hidden";
 deleteConfirmPanel.innerHTML = `
@@ -375,6 +491,33 @@ const toastStack = document.createElement("div");
 toastStack.className = "toastStack";
 toastStack.setAttribute("aria-live", "polite");
 toastStack.setAttribute("aria-atomic", "false");
+
+const versionUpdateNotice = document.createElement("aside");
+versionUpdateNotice.className = "versionUpdateNotice hidden";
+versionUpdateNotice.setAttribute("role", "status");
+versionUpdateNotice.innerHTML = `
+  <i class="fa-solid fa-arrow-rotate-right" aria-hidden="true"></i>
+  <div><strong>Доступна новая версия приложения</strong><span>Обновите страницу, когда будет удобно.</span></div>
+  <button class="secondary" type="button" data-version-action="later">Позже</button>
+  <button type="button" data-version-action="reload">Обновить</button>
+`;
+document.body.append(versionUpdateNotice);
+
+window.addEventListener("messenger:version-update", () => {
+  versionUpdateNotice.classList.remove("hidden");
+});
+
+versionUpdateNotice.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-version-action]");
+  if (!button) return;
+  if (button.dataset.versionAction === "later") {
+    window.MessengerVersionCheck?.dismiss();
+    versionUpdateNotice.classList.add("hidden");
+    return;
+  }
+  window.MessengerVersionCheck?.acceptCurrentVersion();
+  window.location.reload();
+});
 
 const imageViewer = document.createElement("div");
 imageViewer.className = "imageViewer hidden";
@@ -1141,6 +1284,7 @@ function registerSocketHandlers(socket) {
   socket.on("chat:message_created", ({ message }) => {
     if (!message) return;
     let nextMessage = message;
+    const shouldPlayNotification = message.direction === "in";
     const shouldReadImmediately = message.direction === "in" && message.peer_id === state.activeChatId && !message.read_at;
     if (shouldReadImmediately) {
       const optimisticReadAt = Math.floor(Date.now() / 1000);
@@ -1163,9 +1307,13 @@ function registerSocketHandlers(socket) {
         renderActiveChatWhenUseful({ preserveScroll: true });
       });
     }
-    upsertSocketMessage(nextMessage, { stickToBottom: message.peer_id === state.activeChatId }).catch((error) => {
-      setStatus(els.chatStatus, error.message, true);
-    });
+    upsertSocketMessage(nextMessage, { stickToBottom: message.peer_id === state.activeChatId })
+      .then(() => {
+        if (shouldPlayNotification) playMessageNotification();
+      })
+      .catch((error) => {
+        setStatus(els.chatStatus, error.message, true);
+      });
   });
   socket.on("chat:message_updated", ({ message }) => {
     if (!message) return;
@@ -1309,7 +1457,10 @@ function activeChatRenderSignature() {
     .map((pin) => `${pin.id}:${pin.message_id}:${pin.scope || ""}:${pin.created_at || ""}`)
     .sort()
     .join(";");
-  return `${chatId}::${messages}::${pins}`;
+  const search = chatSearch.active
+    ? `search:${chatSearch.query}:${chatSearch.period}:${chatSearch.dateFrom}:${chatSearch.dateTo}:${chatSearch.type}`
+    : "";
+  return `${chatId}::${messages}::${pins}::${search}`;
 }
 
 function renderActiveChatWhenUseful(options = {}) {
@@ -1598,7 +1749,7 @@ function renderPinnedPanel() {
   renderSelectionPanel();
 }
 
-function jumpToMessage(messageId) {
+function jumpToMessage(messageId, highlightClass = "pinnedTarget", highlightDuration = 1000) {
   if (!messageId) return;
   const bubble = els.messages.querySelector(`[data-message-id="${messageId}"]`);
   if (!bubble) return;
@@ -1609,10 +1760,12 @@ function jumpToMessage(messageId) {
     const targetTop = els.messages.scrollTop + bubbleRect.top - messagesRect.top - (els.messages.clientHeight / 2) + (bubbleRect.height / 2);
     els.messages.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
   }
-  bubble.classList.remove("pinnedTarget");
+  bubble.classList.remove(highlightClass);
   window.setTimeout(() => {
-    bubble.classList.add("pinnedTarget");
-    setTimeout(() => bubble.classList.remove("pinnedTarget"), 1000);
+    bubble.classList.add(highlightClass);
+    if (highlightDuration > 0) {
+      setTimeout(() => bubble.classList.remove(highlightClass), highlightDuration);
+    }
   }, isVisible ? 120 : 420);
 }
 
@@ -2074,6 +2227,7 @@ function removeChatLocally(peerId, conversationId = null) {
   state.messages = state.messages.filter((message) => message.peer_id !== targetPeerId && message.conversation_id !== conversationId);
   state.pins = state.pins.filter((pin) => pin.peer_id !== targetPeerId && pin.conversation_id !== conversationId);
   if (state.activeChatId === targetPeerId) {
+    closeChatSearch({ render: false });
     state.activeChatId = null;
     selectionMode = false;
     selectedMessageIds.clear();
@@ -2113,6 +2267,186 @@ function unreadCountForChat(peerId) {
   return state.messages.filter((message) => (
     message.peer_id === peerId && message.direction === "in" && !message.read_at
   )).length;
+}
+
+function chatSearchLabelForMessage(message) {
+  const payload = message.payload || {};
+  if (payload.type === "voice") return "голосовое voice audio";
+  if (payload.type === "file") {
+    const file = payload.file || {};
+    const labels = ["файл file attachment", file.name || "", file.mimeType || "", payload.text || ""];
+    if (isImageFile(file)) labels.push("изображение картинка фото image photo");
+    if (isVideoFile(file)) labels.push("видео video");
+    return labels.join(" ");
+  }
+  return payload.text || "";
+}
+
+function messageHasSearchLink(message) {
+  return /(?:https?:\/\/|www\.)\S+/i.test(chatSearchLabelForMessage(message));
+}
+
+function messageMatchesChatSearchType(message) {
+  const payload = message.payload || {};
+  const file = payload.file || {};
+  const isMedia = payload.type === "file" && (isImageFile(file) || isVideoFile(file));
+  if (chatSearch.type === "media") return isMedia;
+  if (chatSearch.type === "files") return payload.type === "file" && !isMedia;
+  if (chatSearch.type === "links") return messageHasSearchLink(message);
+  if (chatSearch.type === "voice") return payload.type === "voice";
+  return true;
+}
+
+function messageTimestampMs(value) {
+  const timestamp = Number(value) || 0;
+  // The API stores timestamps in seconds, while optimistic client messages use milliseconds.
+  return timestamp > 0 && timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp;
+}
+
+function messageMatchesChatSearchPeriod(message) {
+  if (chatSearch.period === "all") return true;
+  const createdAt = messageTimestampMs(message.created_at);
+  if (!createdAt) return false;
+  const now = new Date();
+  if (chatSearch.period === "today") {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    return createdAt >= start;
+  }
+  if (chatSearch.period === "week") return createdAt >= Date.now() - 7 * 24 * 60 * 60 * 1000;
+  if (chatSearch.period === "month") return createdAt >= Date.now() - 30 * 24 * 60 * 60 * 1000;
+  if (chatSearch.period === "custom") {
+    const from = chatSearch.dateFrom ? new Date(`${chatSearch.dateFrom}T00:00:00`).getTime() : 0;
+    const to = chatSearch.dateTo ? new Date(`${chatSearch.dateTo}T23:59:59.999`).getTime() : Infinity;
+    return createdAt >= from && createdAt <= to;
+  }
+  return true;
+}
+
+function hasChatSearchCriteria() {
+  return Boolean(
+    chatSearch.query.trim()
+    || chatSearch.type !== "all"
+    || chatSearch.period !== "all",
+  );
+}
+
+function getChatSearchMatches(messages) {
+  if (!chatSearch.active || !hasChatSearchCriteria()) return [];
+  const query = chatSearch.query.trim().toLowerCase();
+  return messages
+    .filter((message) => (
+      (!query || chatSearchLabelForMessage(message).toLowerCase().includes(query))
+      && messageMatchesChatSearchType(message)
+      && messageMatchesChatSearchPeriod(message)
+    ))
+    .sort((a, b) => b.created_at - a.created_at);
+}
+
+function syncChatSearchResult(matches) {
+  const index = matches.findIndex((message) => message.id === chatSearch.currentMessageId);
+  if (index >= 0) return index;
+  chatSearch.currentMessageId = matches[0]?.id || null;
+  return matches.length ? 0 : -1;
+}
+
+function updateChatSearchPanel(total, matches) {
+  chatSearchPanel.classList.toggle("hidden", !chatSearch.active);
+  els.chat?.classList.toggle("chatSearchMode", chatSearch.active);
+  els.messageForm.classList.toggle("hidden", chatSearch.active);
+  chatSearchFiltersPopover.classList.toggle("hidden", !chatSearch.filtersOpen);
+  chatSearchFilterButton.classList.toggle(
+    "active",
+    chatSearch.type !== "all" || chatSearch.period !== "all",
+  );
+  if (chatSearch.active) {
+    attachmentDraftPanel.classList.add("hidden");
+    const index = syncChatSearchResult(matches);
+    chatSearchCounter.textContent = hasChatSearchCriteria()
+      ? (matches.length ? `${index + 1} из ${matches.length}` : "Ничего не найдено")
+      : `Сообщений: ${total}`;
+    chatSearchPreviousButton.disabled = index <= 0;
+    chatSearchNextButton.disabled = index < 0 || index >= matches.length - 1;
+  } else {
+    renderAttachmentDrafts();
+  }
+}
+
+function openChatSearch() {
+  if (!state.activeChatId) return;
+  chatSearch.active = true;
+  chatSearch.query = "";
+  chatSearch.filtersOpen = false;
+  chatSearch.currentMessageId = null;
+  chatSearchInput.value = "";
+  renderActiveChat({ preserveScroll: true });
+  requestAnimationFrame(() => chatSearchInput.focus());
+}
+
+function closeChatSearch(options = {}) {
+  const wasActive = chatSearch.active;
+  chatSearch.active = false;
+  chatSearch.query = "";
+  chatSearch.filtersOpen = false;
+  chatSearch.currentMessageId = null;
+  chatSearchInput.value = "";
+  chatSearchPanel.classList.add("hidden");
+  chatSearchFiltersPopover.classList.add("hidden");
+  els.chat?.classList.remove("chatSearchMode");
+  els.messageForm.classList.remove("hidden");
+  renderAttachmentDrafts();
+  if (wasActive && options.render !== false) {
+    renderActiveChat({ preserveScroll: true });
+  }
+}
+
+function toggleChatSearchFilters() {
+  if (!chatSearch.active) return;
+  chatSearch.filtersOpen = !chatSearch.filtersOpen;
+  if (chatSearch.filtersOpen) syncChatSearchFilterControls();
+  chatSearchFiltersPopover.classList.toggle("hidden", !chatSearch.filtersOpen);
+}
+
+function syncChatSearchFilterControls() {
+  chatSearchPeriod.value = chatSearch.period;
+  chatSearchDateFrom.value = chatSearch.dateFrom;
+  chatSearchDateTo.value = chatSearch.dateTo;
+  chatSearchDateRange.classList.toggle("hidden", chatSearch.period !== "custom");
+  chatSearchFiltersPopover.dataset.selectedType = chatSearch.type;
+  chatSearchFiltersPopover.querySelectorAll("[data-chat-search-type]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.chatSearchType === chatSearch.type);
+  });
+}
+
+function applyChatSearchFilters() {
+  chatSearch.period = chatSearchPeriod.value;
+  chatSearch.dateFrom = chatSearchDateFrom.value;
+  chatSearch.dateTo = chatSearchDateTo.value;
+  chatSearch.type = chatSearchFiltersPopover.dataset.selectedType || "all";
+  chatSearch.currentMessageId = null;
+  chatSearch.filtersOpen = false;
+  renderActiveChat({ preserveScroll: true, focusSearchResult: true, force: true });
+}
+
+function resetChatSearchFilters() {
+  chatSearch.period = "all";
+  chatSearch.dateFrom = "";
+  chatSearch.dateTo = "";
+  chatSearch.type = "all";
+  chatSearch.currentMessageId = null;
+  syncChatSearchFilterControls();
+  chatSearch.filtersOpen = false;
+  renderActiveChat({ preserveScroll: true, focusSearchResult: true, force: true });
+}
+
+function moveChatSearchResult(direction) {
+  const chat = state.chats.get(state.activeChatId);
+  if (!chat) return;
+  const matches = getChatSearchMatches(state.messages.filter((message) => message.peer_id === chat.userId));
+  const index = syncChatSearchResult(matches);
+  const nextIndex = index + direction;
+  if (nextIndex < 0 || nextIndex >= matches.length) return;
+  chatSearch.currentMessageId = matches[nextIndex].id;
+  renderActiveChat({ preserveScroll: true, focusSearchResult: true, force: true });
 }
 
 function chatTitle(chat) {
@@ -2199,6 +2533,7 @@ async function startChat(peer) {
     publicKey: peer.public_key || peer.publicKey,
     presence: peer.presence,
   }, peer.public_profile || {}));
+  closeChatSearch({ render: false });
   state.activeChatId = peer.user_id || peer.userId;
   hideSearchResult();
   els.searchInput.value = "";
@@ -3858,6 +4193,59 @@ els.messageText.addEventListener("input", () => {
   scheduleTypingStop();
 });
 
+chatSearchInput.addEventListener("input", () => {
+  chatSearch.query = chatSearchInput.value;
+  chatSearch.currentMessageId = null;
+  renderActiveChat({ preserveScroll: true, focusSearchResult: true, force: true });
+});
+
+chatSearchInput.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeChatSearch();
+  }
+});
+
+chatSearchFilterButton.addEventListener("click", (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  toggleChatSearchFilters();
+});
+
+chatSearchPreviousButton.addEventListener("click", () => moveChatSearchResult(-1));
+chatSearchNextButton.addEventListener("click", () => moveChatSearchResult(1));
+
+chatSearchPeriod.addEventListener("change", () => {
+  chatSearchDateRange.classList.toggle("hidden", chatSearchPeriod.value !== "custom");
+});
+
+chatSearchFiltersPopover.addEventListener("click", (event) => {
+  if (event.target === chatSearchFiltersPopover) {
+    chatSearch.filtersOpen = false;
+    chatSearchFiltersPopover.classList.add("hidden");
+    return;
+  }
+  const typeButton = event.target.closest("[data-chat-search-type]");
+  if (typeButton) {
+    chatSearchFiltersPopover.dataset.selectedType = typeButton.dataset.chatSearchType;
+    chatSearchFiltersPopover.querySelectorAll("[data-chat-search-type]").forEach((button) => {
+      button.classList.toggle("active", button === typeButton);
+    });
+    return;
+  }
+  const actionButton = event.target.closest("[data-chat-search-filter-action]");
+  if (!actionButton) return;
+  const { chatSearchFilterAction: action } = actionButton.dataset;
+  if (action === "close") {
+    chatSearch.filtersOpen = false;
+    chatSearchFiltersPopover.classList.add("hidden");
+  } else if (action === "reset") {
+    resetChatSearchFilters();
+  } else if (action === "apply") {
+    applyChatSearchFilters();
+  }
+});
+
 els.attachButton.addEventListener("click", () => {
   const chat = state.chats.get(state.activeChatId);
   if (!chat) {
@@ -4126,6 +4514,7 @@ function renderChatList() {
     button.addEventListener("click", async () => {
       hideChatContextMenu();
       if (state.activeChatId !== chat.userId) {
+        closeChatSearch({ render: false });
         selectionMode = false;
         selectedMessageIds.clear();
       }
@@ -4155,6 +4544,7 @@ function renderActiveChat(options = {}) {
   els.messageText.disabled = !chat;
 
   if (!chat) {
+    closeChatSearch({ render: false });
     els.chatAvatar.classList.add("hidden");
     renderPinnedPanel();
     els.chatHeader.classList.remove("clickable");
@@ -4172,10 +4562,32 @@ function renderActiveChat(options = {}) {
   const presenceText = isTyping ? "печатает..." : presence.text;
   const customPresence = chat.presenceMode === "dnd" ? " · не беспокоить" : "";
   els.chatHeader.classList.add("clickable");
-  els.chatHeader.innerHTML = `${avatarHtml(chat.avatar, "avatarHeader", chat.avatarShape, chat.presenceMode)}<div><h2>${escapeHtml(chatTitle(chat))}</h2><p class="${presence.online || isTyping ? "presenceOnline" : ""}">${presenceText}${isTyping ? "" : customPresence}</p></div>`;
+  els.chatHeader.innerHTML = `
+    <div class="chatHeaderIdentity">
+      ${avatarHtml(chat.avatar, "avatarHeader", chat.avatarShape, chat.presenceMode)}
+      <div>
+        <h2>${escapeHtml(chatTitle(chat))}</h2>
+        <p class="${presence.online || isTyping ? "presenceOnline" : ""}">${presenceText}${isTyping ? "" : customPresence}</p>
+      </div>
+    </div>
+    <button class="chatHeaderSearchButton ${chatSearch.active ? "active" : ""}" type="button" title="${chatSearch.active ? "Закрыть поиск" : "Поиск по чату"}" data-chat-search-trigger data-mobile-profile-action="chat-search">
+      <i class="fa-solid ${chatSearch.active ? "fa-xmark" : "fa-magnifying-glass"}"></i>
+    </button>
+  `;
   els.chatAvatar = els.chatHeader.querySelector(".avatarHeader") || els.chatHeader.querySelector(".avatar");
   els.chatHeader.onclick = () => openPeerProfileModal(chat);
+  els.chatHeader.querySelector("[data-chat-search-trigger]")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (chatSearch.active) {
+      closeChatSearch();
+    } else {
+      openChatSearch();
+    }
+  });
   const chatMessages = state.messages.filter((message) => message.peer_id === chat.userId);
+  const searchMatches = getChatSearchMatches(chatMessages);
+  updateChatSearchPanel(chatMessages.length, searchMatches);
   renderPinnedPanel();
   const globalPins = state.pins.filter((pin) => pin.peer_id === chat.userId && pin.scope === "all");
   const timeline = [
@@ -4220,7 +4632,8 @@ function renderActiveChat(options = {}) {
 
     const bubble = document.createElement("article");
     const isSelected = selectedMessageIds.has(message.id);
-    bubble.className = `bubble ${selectionMode ? "selectable" : ""} ${isSelected ? "selected" : ""}`;
+    const isSearchTarget = chatSearch.active && chatSearch.currentMessageId === message.id;
+    bubble.className = `bubble ${selectionMode ? "selectable" : ""} ${isSelected ? "selected" : ""} ${isSearchTarget ? "searchTarget" : ""}`;
     bubble.dataset.messageId = message.id;
     bubble.addEventListener("contextmenu", (event) => showMessageContextMenu(event, message));
     bubble.addEventListener("dblclick", (event) => {
@@ -4390,6 +4803,9 @@ function renderActiveChat(options = {}) {
     });
   } else {
     els.messages.scrollTop = previousScrollTop;
+  }
+  if (options.focusSearchResult && chatSearch.currentMessageId) {
+    requestAnimationFrame(() => jumpToMessage(chatSearch.currentMessageId, "searchTarget", 0));
   }
   lastActiveChatRenderSignature = activeChatRenderSignature();
   pendingActiveChatRender = false;
@@ -4652,6 +5068,10 @@ document.addEventListener("click", (event) => {
   }
   if (!chatContextMenu.contains(event.target)) {
     hideChatContextMenu();
+  }
+  if (chatSearch.filtersOpen && !chatSearchPanel.contains(event.target) && !chatSearchFiltersPopover.contains(event.target)) {
+    chatSearch.filtersOpen = false;
+    chatSearchFiltersPopover.classList.add("hidden");
   }
 });
 
