@@ -92,8 +92,10 @@ const TYPING_IDLE_MS = 1800;
 const TYPING_SEND_INTERVAL_MS = 1200;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const FILE_UPLOAD_CHUNK_BYTES = 1024 * 1024;
+const MESSAGE_PAGE_SIZE = 50;
 const MESSAGE_REACTIONS = ["❤️", "👍", "👎", "🔥", "😮"];
 const NOTIFICATION_SOUND_URL = "/static/sounds/notification.wav";
+const CRYPTO_WORKER_URL = "/static/crypto-worker.js";
 
 const state = {
   token: null,
@@ -112,9 +114,16 @@ const state = {
   chatKeys: new Map(),
   fileData: new Map(),
   messages: [],
+  messagePages: new Map(),
   pins: [],
   typingPeers: new Map(),
 };
+
+let cryptoWorker = null;
+let cryptoWorkerTaskId = 0;
+const cryptoWorkerTasks = new Map();
+let cryptoWorkerUnavailable = false;
+const managedObjectUrls = new Set();
 
 const els = {
   loadingPanel: document.querySelector("#loadingPanel"),
@@ -415,6 +424,7 @@ const chatContextMenu = document.createElement("div");
 chatContextMenu.className = "chatContextMenu hidden";
 chatContextMenu.innerHTML = `
   <button type="button" data-action="pin-chat"><i class="fa-solid fa-thumbtack"></i><span>Закрепить чат</span></button>
+  <button type="button" data-action="mute-chat"><i class="fa-regular fa-bell-slash"></i><span>Отключить уведомления</span></button>
   <button type="button" data-action="delete-chat-self"><i class="fa-solid fa-eye-slash"></i><span>Удалить чат у себя</span></button>
   <button class="dangerChatAction" type="button" data-action="delete-chat-all"><i class="fa-solid fa-trash"></i><span>Удалить чат у обоих</span></button>
 `;
@@ -574,20 +584,22 @@ function openImageViewer(file) {
 
 function openMediaViewer(file) {
   const isVideo = isVideoFile(file);
+  const sourceUrl = fileDisplayUrl(file);
+  const downloadUrl = fileDownloadUrl(file);
   imageViewerImg.classList.toggle("hidden", isVideo);
   imageViewerVideo.classList.toggle("hidden", !isVideo);
   if (isVideo) {
     imageViewerImg.removeAttribute("src");
-    imageViewerVideo.src = file.dataUrl;
+    imageViewerVideo.src = sourceUrl;
     imageViewerVideo.setAttribute("aria-label", file.name || "Видео");
   } else {
     imageViewerVideo.pause();
     imageViewerVideo.removeAttribute("src");
     imageViewerVideo.load();
-    imageViewerImg.src = file.dataUrl;
+    imageViewerImg.src = sourceUrl;
     imageViewerImg.alt = file.name || "Изображение";
   }
-  imageViewerDownload.href = file.dataUrl;
+  imageViewerDownload.href = downloadUrl;
   imageViewerDownload.download = file.name || (isVideo ? "video" : "image");
   imageViewer.classList.remove("hidden");
 }
@@ -742,6 +754,53 @@ function bytesToDataUrl(bytes, mimeType) {
   return `data:${mimeType || "application/octet-stream"};base64,${bytesToBase64(bytes)}`;
 }
 
+function dataUrlToBlob(dataUrl, fallbackMimeType = "application/octet-stream") {
+  const separator = dataUrl.indexOf(",");
+  if (separator < 0) throw new Error("Invalid file data");
+  const header = dataUrl.slice(0, separator);
+  const mimeType = /data:([^;,]+)/i.exec(header)?.[1] || fallbackMimeType;
+  return new Blob([dataUrlToBytes(dataUrl)], { type: mimeType });
+}
+
+function createManagedObjectUrl(blob) {
+  const objectUrl = URL.createObjectURL(blob);
+  managedObjectUrls.add(objectUrl);
+  return objectUrl;
+}
+
+function revokeManagedObjectUrl(objectUrl) {
+  if (!objectUrl || !managedObjectUrls.has(objectUrl)) return;
+  URL.revokeObjectURL(objectUrl);
+  managedObjectUrls.delete(objectUrl);
+}
+
+function clearManagedObjectUrls() {
+  for (const objectUrl of managedObjectUrls) {
+    URL.revokeObjectURL(objectUrl);
+  }
+  managedObjectUrls.clear();
+}
+
+function fileDisplayUrl(file) {
+  return file?.objectUrl || file?.dataUrl || "";
+}
+
+function fileDownloadUrl(file) {
+  return file?.objectUrl || file?.dataUrl || "#";
+}
+
+function clearFileDataCache() {
+  const activeObjectUrls = new Set([
+    ...state.messages.map((message) => message.payload?.file?.objectUrl).filter(Boolean),
+    ...draftFiles.map((file) => file.objectUrl).filter(Boolean),
+  ]);
+  for (const objectUrl of state.fileData.values()) {
+    if (activeObjectUrls.has(objectUrl)) continue;
+    revokeManagedObjectUrl(objectUrl);
+  }
+  state.fileData.clear();
+}
+
 async function encryptFileData(file, privateKey, peerPublicJwk, conversationId, fileId) {
   const key = await conversationKey(privateKey, peerPublicJwk, conversationId);
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -770,18 +829,142 @@ async function loadEncryptedFile(file, privateKey, peerPublicJwk, conversationId
   const cached = state.fileData.get(file.id);
   if (cached) return cached;
   const stored = await api(`/api/files/${encodeURIComponent(file.id)}`);
-  const key = await conversationKey(privateKey, peerPublicJwk, conversationId);
-  const additionalData = enc.encode(`file:${conversationId}:${file.id}`);
-  const plain = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: base64ToBytes(stored.iv), additionalData },
-    key,
-    base64ToBytes(stored.ciphertext),
-  );
-  const dataUrl = bytesToDataUrl(plain, file.mimeType);
+  const objectUrl = await decryptFileDataMaybeWorker(stored, file, privateKey, peerPublicJwk, conversationId);
   if (!privacySettings().media.noLongFileCache) {
-    state.fileData.set(file.id, dataUrl);
+    state.fileData.set(file.id, objectUrl);
   }
-  return dataUrl;
+  return objectUrl;
+}
+
+function getCryptoWorker() {
+  if (cryptoWorkerUnavailable || typeof Worker === "undefined") return null;
+  if (cryptoWorker) return cryptoWorker;
+  try {
+    cryptoWorker = new Worker(CRYPTO_WORKER_URL);
+    cryptoWorker.addEventListener("message", (event) => {
+      const { id, ok, result, error } = event.data || {};
+      const task = cryptoWorkerTasks.get(id);
+      if (!task) return;
+      cryptoWorkerTasks.delete(id);
+      if (ok) {
+        task.resolve(result);
+      } else {
+        task.reject(new Error(error || "Crypto worker failed"));
+      }
+    });
+    cryptoWorker.addEventListener("error", (error) => {
+      cryptoWorkerUnavailable = true;
+      for (const task of cryptoWorkerTasks.values()) {
+        task.reject(error instanceof Error ? error : new Error("Crypto worker failed"));
+      }
+      cryptoWorkerTasks.clear();
+      cryptoWorker?.terminate();
+      cryptoWorker = null;
+    });
+    return cryptoWorker;
+  } catch (error) {
+    console.warn("Crypto worker unavailable", error);
+    cryptoWorkerUnavailable = true;
+    return null;
+  }
+}
+
+function runCryptoWorker(type, payload) {
+  const worker = getCryptoWorker();
+  if (!worker) return Promise.reject(new Error("Crypto worker unavailable"));
+  const id = `${Date.now()}:${++cryptoWorkerTaskId}`;
+  return new Promise((resolve, reject) => {
+    cryptoWorkerTasks.set(id, { resolve, reject });
+    try {
+      worker.postMessage({ id, type, payload });
+    } catch (error) {
+      cryptoWorkerTasks.delete(id);
+      reject(error);
+    }
+  });
+}
+
+function markCryptoWorkerUnavailable(error) {
+  if (cryptoWorkerUnavailable) return;
+  cryptoWorkerUnavailable = true;
+  console.warn("Crypto worker disabled, using main thread crypto", error);
+  for (const task of cryptoWorkerTasks.values()) {
+    task.reject(error instanceof Error ? error : new Error("Crypto worker disabled"));
+  }
+  cryptoWorker?.terminate();
+  cryptoWorker = null;
+  cryptoWorkerTasks.clear();
+}
+
+function shutdownCryptoWorker() {
+  for (const task of cryptoWorkerTasks.values()) {
+    task.reject(new Error("Crypto worker stopped"));
+  }
+  cryptoWorker?.terminate();
+  cryptoWorker = null;
+  cryptoWorkerTasks.clear();
+  cryptoWorkerUnavailable = false;
+}
+
+function shouldDisableCryptoWorker(error) {
+  return (
+    error?.message === "Crypto worker unavailable"
+    || error?.name === "DataCloneError"
+    || /could not be cloned|failed to execute 'postMessage'/i.test(error?.message || "")
+  );
+}
+
+async function encryptPayloadMaybeWorker(payload, privateKey, peerPublicJwk, conversationId) {
+  try {
+    return await runCryptoWorker("encryptPayload", { payload, privateKey, peerPublicJwk, conversationId });
+  } catch (error) {
+    if (shouldDisableCryptoWorker(error)) markCryptoWorkerUnavailable(error);
+    return encryptPayload(payload, privateKey, peerPublicJwk, conversationId);
+  }
+}
+
+async function decryptPayloadMaybeWorker(box, privateKey, peerPublicJwk, options = {}) {
+  try {
+    return await runCryptoWorker("decryptPayload", { box, privateKey, peerPublicJwk, options });
+  } catch (error) {
+    if (shouldDisableCryptoWorker(error)) markCryptoWorkerUnavailable(error);
+    return decryptPayload(box, privateKey, peerPublicJwk, options);
+  }
+}
+
+async function encryptFileDataMaybeWorker(file, privateKey, peerPublicJwk, conversationId, fileId) {
+  try {
+    return await runCryptoWorker("encryptFileData", { file, privateKey, peerPublicJwk, conversationId, fileId });
+  } catch (error) {
+    if (shouldDisableCryptoWorker(error)) markCryptoWorkerUnavailable(error);
+    return encryptFileData(file, privateKey, peerPublicJwk, conversationId, fileId);
+  }
+}
+
+async function encryptFileDataBytesMaybeWorker(file, privateKey, peerPublicJwk, conversationId, fileId) {
+  try {
+    return await runCryptoWorker("encryptFileDataBytes", { file, privateKey, peerPublicJwk, conversationId, fileId });
+  } catch (error) {
+    if (shouldDisableCryptoWorker(error)) markCryptoWorkerUnavailable(error);
+    return encryptFileDataBytes(file, privateKey, peerPublicJwk, conversationId, fileId);
+  }
+}
+
+async function decryptFileDataMaybeWorker(stored, file, privateKey, peerPublicJwk, conversationId) {
+  try {
+    const result = await runCryptoWorker("decryptFileData", { stored, file, privateKey, peerPublicJwk, conversationId });
+    return createManagedObjectUrl(new Blob([result.bytes], { type: result.mimeType || file.mimeType || "application/octet-stream" }));
+  } catch (error) {
+    if (shouldDisableCryptoWorker(error)) markCryptoWorkerUnavailable(error);
+    const key = await conversationKey(privateKey, peerPublicJwk, conversationId);
+    const additionalData = enc.encode(`file:${conversationId}:${file.id}`);
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: base64ToBytes(stored.iv), additionalData },
+      key,
+      base64ToBytes(stored.ciphertext),
+    );
+    return createManagedObjectUrl(new Blob([plain], { type: file.mimeType || "application/octet-stream" }));
+  }
 }
 
 async function api(path, options = {}) {
@@ -1088,6 +1271,13 @@ function showChatContextMenu(event, chat, options = {}) {
     pinButton.dataset.action = pinned ? "unpin-chat" : "pin-chat";
     pinButton.querySelector("span").textContent = pinned ? "Открепить чат" : "Закрепить чат";
   }
+  const muteButton = chatContextMenu.querySelector('[data-action="mute-chat"], [data-action="unmute-chat"]');
+  if (muteButton) {
+    const muted = Boolean(chat.mutedAt);
+    muteButton.dataset.action = muted ? "unmute-chat" : "mute-chat";
+    muteButton.querySelector("span").textContent = muted ? "Включить уведомления" : "Отключить уведомления";
+    muteButton.querySelector("i").className = muted ? "fa-regular fa-bell" : "fa-regular fa-bell-slash";
+  }
   showAnimatedElement(chatContextMenu);
   if (mobileSheet) {
     chatContextMenu.style.left = "0";
@@ -1284,6 +1474,7 @@ function clearComposerMode() {
   editingMessage = null;
   pendingDeleteMessage = null;
   replyingMessage = null;
+  draftFiles.forEach((file) => revokeManagedObjectUrl(file.objectUrl));
   draftFiles = [];
   renderAttachmentDrafts();
   hideComposerNotice();
@@ -1306,8 +1497,9 @@ function renderAttachmentDrafts() {
     <div class="draftList">
       ${draftFiles.map((item) => {
         const isImage = isImageFile(item);
+        const previewUrl = fileDisplayUrl(item);
         const preview = isImage
-          ? `<img src="${escapeHtml(item.dataUrl)}" alt="${escapeHtml(item.name)}" />`
+          ? `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(item.name)}" />`
           : `<span class="draftFileIcon"><i class="fa-solid fa-file"></i></span>`;
         return `
           <article class="draftItem">
@@ -1322,6 +1514,90 @@ function renderAttachmentDrafts() {
           </article>
         `;
       }).join("")}
+    </div>
+  `;
+}
+
+function skeletonLine(className, extraStyle = "") {
+  return `<span class="skeletonBlock ${className}" ${extraStyle ? `style="${extraStyle}"` : ""}></span>`;
+}
+
+function chatSkeletonHtml(count = 7) {
+  return `
+    <div class="chatSkeletonList" aria-hidden="true">
+      ${Array.from({ length: count }, (_, index) => `
+        <article class="chatSkeletonItem">
+          ${skeletonLine("chatSkeletonAvatar")}
+          ${skeletonLine("chatSkeletonName", `width:${48 + ((index * 13) % 24)}%`)}
+          ${skeletonLine("chatSkeletonTime")}
+          ${skeletonLine("chatSkeletonPreview", `width:${62 + ((index * 17) % 22)}%`)}
+        </article>
+      `).join("")}
+    </div>
+  `;
+}
+
+function searchSkeletonHtml(count = 3) {
+  return `
+    <div class="searchSkeletonList" aria-hidden="true">
+      ${Array.from({ length: count }, (_, index) => `
+        <article class="chatSkeletonItem">
+          ${skeletonLine("chatSkeletonAvatar")}
+          ${skeletonLine("chatSkeletonName", `width:${50 + ((index * 13) % 20)}%`)}
+          ${skeletonLine("chatSkeletonPreview", `width:${56 + ((index * 17) % 22)}%`)}
+        </article>
+      `).join("")}
+    </div>
+  `;
+}
+
+function messageSkeletonHtml(count = 8) {
+  const widths = [310, 230, 360, 190, 330, 270, 220, 340];
+  const heights = [58, 46, 72, 44, 220, 54, 68, 48];
+  return `
+    <div class="messageSkeletonList" aria-hidden="true">
+      ${Array.from({ length: count }, (_, index) => {
+        const direction = index % 3 === 1 ? "out" : "in";
+        const isMedia = index === 4;
+        return `
+          <div class="messageSkeletonRow ${direction}">
+            <div class="messageSkeletonBubble ${isMedia ? "mediaSkeletonBubble" : ""}" style="--skeleton-width:${widths[index % widths.length]}px;--skeleton-height:${heights[index % heights.length]}px"></div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function settingsSkeletonHtml(count = 5) {
+  return `
+    <div class="settingsSkeletonList" aria-hidden="true">
+      ${Array.from({ length: count }, (_, index) => `
+        <section class="settingsSkeletonCard">
+          ${skeletonLine("settingsSkeletonTitle", `width:${38 + ((index * 11) % 22)}%`)}
+          ${skeletonLine("settingsSkeletonText", `width:${58 + ((index * 9) % 26)}%`)}
+        </section>
+      `).join("")}
+    </div>
+  `;
+}
+
+function profileSkeletonHtml() {
+  return `
+    <div class="profileSkeletonBody" aria-hidden="true">
+      <div class="profileSkeletonHeader">
+        ${skeletonLine("profileSkeletonAvatar")}
+        ${skeletonLine("profileSkeletonName")}
+      </div>
+      <section class="profileSkeletonCard">
+        ${skeletonLine("profileSkeletonLine", "width:62%")}
+        ${skeletonLine("profileSkeletonLine", "width:48%")}
+        ${skeletonLine("profileSkeletonLine", "width:78%")}
+      </section>
+      <section class="profileSkeletonCard">
+        ${skeletonLine("profileSkeletonLine", "width:44%")}
+        ${skeletonLine("profileSkeletonLine", "width:72%")}
+      </section>
     </div>
   `;
 }
@@ -1370,6 +1646,15 @@ function enablePollingFallback(refresh = true) {
 function disablePollingFallback() {
   state.socketFallback = false;
   pauseMessagePolling();
+}
+
+function isChatSocketConnected() {
+  return Boolean(state.socket?.connected && !state.socketFallback);
+}
+
+async function refreshMessagesIfSocketUnavailable(options = {}) {
+  if (isChatSocketConnected()) return;
+  await loadMessages(options);
 }
 
 function disconnectChatSocket() {
@@ -1440,7 +1725,8 @@ function registerSocketHandlers(socket) {
   socket.on("chat:message_created", ({ message }) => {
     if (!message) return;
     let nextMessage = message;
-    const shouldPlayNotification = message.direction === "in";
+    const mutedChat = state.chats.get(message.peer_id)?.mutedAt;
+    const shouldPlayNotification = message.direction === "in" && !mutedChat;
     const shouldReadImmediately = message.direction === "in" && message.peer_id === state.activeChatId && !message.read_at;
     if (shouldReadImmediately) {
       const optimisticReadAt = Math.floor(Date.now() / 1000);
@@ -1450,17 +1736,23 @@ function registerSocketHandlers(socket) {
         body: JSON.stringify({ peer_id: message.peer_id }),
       }).then((result) => {
         if (!result.read_at) return;
+        let updatedMessage = null;
         state.messages = state.messages.map((item) => (
-          item.id === message.id ? { ...item, read_at: result.read_at } : item
+          item.id === message.id ? (updatedMessage = { ...item, read_at: result.read_at }) : item
         ));
         renderChatList();
-        renderActiveChatWhenUseful({ preserveScroll: true });
+        if (updatedMessage && !patchMessageMeta(updatedMessage)) {
+          renderActiveChatWhenUseful({ preserveScroll: true });
+        }
       }).catch(() => {
+        let updatedMessage = null;
         state.messages = state.messages.map((item) => (
-          item.id === message.id ? { ...item, read_at: null } : item
+          item.id === message.id ? (updatedMessage = { ...item, read_at: null }) : item
         ));
         renderChatList();
-        renderActiveChatWhenUseful({ preserveScroll: true });
+        if (updatedMessage && !patchMessageMeta(updatedMessage)) {
+          renderActiveChatWhenUseful({ preserveScroll: true });
+        }
       });
     }
     upsertSocketMessage(nextMessage, { stickToBottom: message.peer_id === state.activeChatId })
@@ -1507,15 +1799,23 @@ function registerSocketHandlers(socket) {
     }
   });
   socket.on("chat:messages_read", (event) => {
-    state.messages = state.messages.map((message) => (
-      message.peer_id === event.peer_id
+    const changedMessages = [];
+    state.messages = state.messages.map((message) => {
+      if (
+        message.peer_id === event.peer_id
         && !message.read_at
         && (message.direction === "out" || event.reader_id === state.userId)
-        ? { ...message, read_at: event.read_at }
-        : message
-    ));
+      ) {
+        const updatedMessage = { ...message, read_at: event.read_at };
+        changedMessages.push(updatedMessage);
+        return updatedMessage;
+      }
+      return message;
+    });
     renderChatList();
-    renderActiveChatWhenUseful({ preserveScroll: true });
+    if (!changedMessages.every((message) => patchMessageMeta(message))) {
+      renderActiveChatWhenUseful({ preserveScroll: true });
+    }
   });
   socket.on("chat:voice_listened", (event) => {
     state.messages = state.messages.map((message) => {
@@ -1769,6 +2069,16 @@ function createMessageMeta(message) {
   return meta;
 }
 
+function patchMessageMeta(message) {
+  if (message.peer_id !== state.activeChatId) return false;
+  const meta = els.messages.querySelector(`[data-message-id="${CSS.escape(String(message.id))}"] .messageMeta`);
+  if (!meta) return false;
+  meta.replaceWith(createMessageMeta(message));
+  lastActiveChatRenderSignature = activeChatRenderSignature();
+  pendingActiveChatRender = false;
+  return true;
+}
+
 function createMessageReactions(message) {
   const html = renderMessageReactions(message);
   if (!html) return null;
@@ -1905,7 +2215,7 @@ async function forwardPendingMessagesToChat(chat) {
         voice: payload.voice,
         ...base,
       });
-    } else if (payload.type === "file" && payload.file?.dataUrl) {
+    } else if (payload.type === "file" && fileDisplayUrl(payload.file)) {
       await sendEncryptedFile(targetChat, {
         type: "file",
         text: payload.text || "",
@@ -1918,7 +2228,7 @@ async function forwardPendingMessagesToChat(chat) {
       });
     }
   }
-  await loadMessages({ preserveScroll: false, stickToBottom: true });
+  await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
   setStatus(els.chatStatus, messages.length === 1 ? "Сообщение переслано" : `Переслано сообщений: ${messages.length}`);
   return true;
 }
@@ -2189,6 +2499,15 @@ function fileMessageLabel(file, caption = "") {
   return "Файл";
 }
 
+function mediaAspectRatioStyle(file) {
+  const width = Number(file?.width);
+  const height = Number(file?.height);
+  if (width > 0 && height > 0) {
+    return `style="--media-aspect-ratio:${width} / ${height}"`;
+  }
+  return `style="--media-aspect-ratio:${isVideoFile(file) ? "16 / 9" : "4 / 3"}"`;
+}
+
 function readReceiptHtml(message) {
   if (message.direction !== "out") return "";
   const isRead = Boolean(message.read_at);
@@ -2301,12 +2620,53 @@ function fileToDataUrl(file) {
   });
 }
 
+async function objectUrlToDataUrl(objectUrl) {
+  const response = await fetch(objectUrl);
+  if (!response.ok) throw new Error("File read failed");
+  return fileToDataUrl(await response.blob());
+}
+
+async function fileForEncryption(file) {
+  if (file?.dataUrl) return file;
+  if (!file?.objectUrl) throw new Error("Не удалось прочитать файл для шифрования");
+  return { ...file, dataUrl: await objectUrlToDataUrl(file.objectUrl) };
+}
+
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.addEventListener("load", () => resolve(reader.result));
     reader.addEventListener("error", () => reject(reader.error || new Error("Audio read failed")));
     reader.readAsDataURL(blob);
+  });
+}
+
+function mediaDimensionsFromUrl(file) {
+  const sourceUrl = fileDisplayUrl(file);
+  if (!sourceUrl || (!isImageFile(file) && !isVideoFile(file))) {
+    return Promise.resolve({});
+  }
+  return new Promise((resolve) => {
+    if (isVideoFile(file)) {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.muted = true;
+      video.playsInline = true;
+      video.onloadedmetadata = () => resolve({
+        width: video.videoWidth || null,
+        height: video.videoHeight || null,
+      });
+      video.onerror = () => resolve({});
+      video.src = sourceUrl;
+      return;
+    }
+    const image = new Image();
+    image.onload = () => resolve({
+      width: image.naturalWidth || null,
+      height: image.naturalHeight || null,
+    });
+    image.onerror = () => resolve({});
+    image.src = sourceUrl;
   });
 }
 
@@ -2448,6 +2808,7 @@ function applyChatSettings(settings = []) {
       ...chat,
       hiddenAt: setting.hidden_at || null,
       pinnedAt: setting.pinned_at || null,
+      mutedAt: setting.muted_at || null,
     });
   });
 }
@@ -2456,6 +2817,7 @@ function removeChatLocally(peerId, conversationId = null) {
   const targetPeerId = peerId || [...state.chats.values()].find((chat) => chat.conversationId === conversationId)?.userId;
   if (!targetPeerId) return;
   state.chats.delete(targetPeerId);
+  state.messagePages.delete(targetPeerId);
   state.messages = state.messages.filter((message) => message.peer_id !== targetPeerId && message.conversation_id !== conversationId);
   state.pins = state.pins.filter((pin) => pin.peer_id !== targetPeerId && pin.conversation_id !== conversationId);
   if (state.activeChatId === targetPeerId) {
@@ -2481,6 +2843,22 @@ async function setChatPinned(chat, pinned) {
     state.chats.set(chat.userId, {
       ...existing,
       pinnedAt: result.pinned_at || null,
+    });
+  }
+  renderChatList();
+}
+
+async function setChatMuted(chat, muted) {
+  if (!chat?.conversationId) return;
+  const result = await api(`/api/conversations/${chat.conversationId}/settings`, {
+    method: "POST",
+    body: JSON.stringify({ muted }),
+  });
+  const existing = state.chats.get(chat.userId);
+  if (existing) {
+    state.chats.set(chat.userId, {
+      ...existing,
+      mutedAt: result.muted_at || null,
     });
   }
   renderChatList();
@@ -2738,7 +3116,7 @@ function openMessenger() {
   syncMobileChatView();
   renderOwnProfile();
   renderGradientPicker();
-  renderChatList();
+  els.chatList.innerHTML = chatSkeletonHtml();
   renderActiveChat();
   pauseMessagePolling();
   loadMessages({ preserveScroll: false, stickToBottom: true })
@@ -2772,8 +3150,9 @@ async function startChat(peer) {
   hideSearchResult();
   els.searchInput.value = "";
   renderChatList();
-  renderActiveChat();
+  renderActiveChat({ loading: true });
   openActiveChatOnMobile();
+  ensureChatMessagesLoaded(state.activeChatId).catch((error) => setStatus(els.chatStatus, error.message, true));
   if (pendingForwardMessages.length) {
     try {
       await forwardPendingMessagesToChat(state.chats.get(state.activeChatId));
@@ -3240,6 +3619,13 @@ function openSettingsDetail(button) {
 
   els.settingsDetailTitle.textContent = button.dataset.settingsTitle || "Раздел";
   els.settingsDetailDescription.textContent = button.dataset.settingsDescription || "";
+  els.settingsDetailBody.innerHTML = settingsSkeletonHtml(section === "appearance" ? 6 : 4);
+  els.settingsDetail.classList.remove("hidden");
+  requestAnimationFrame(() => renderSettingsDetailContent(button));
+}
+
+function renderSettingsDetailContent(button) {
+  const section = button.dataset.settingsSection;
   if (section === "privacy") {
     renderPrivacySettings();
   } else if (section === "appearance") {
@@ -3247,7 +3633,6 @@ function openSettingsDetail(button) {
   } else {
     renderSettingsPlaceholder(button);
   }
-  els.settingsDetail.classList.remove("hidden");
 }
 
 function renderSettingsPlaceholder(button) {
@@ -3371,8 +3756,6 @@ function renderAppearanceSettings() {
       els.settingsDetailBody.querySelectorAll(".settingsThemePreset").forEach((preset) => {
         preset.classList.toggle("active", preset === button);
       });
-      renderChatList();
-      renderActiveChat({ preserveScroll: true });
       setTimeout(() => {
         isThemeTransitioning = false;
       }, CHAT_THEME_TRANSITION_MS);
@@ -3452,7 +3835,7 @@ function bindPrivacyControls() {
     });
   });
   els.settingsDetailBody.querySelector("[data-action='clear-file-cache']")?.addEventListener("click", () => {
-    state.fileData.clear();
+    clearFileDataCache();
     setStatus(els.chatStatus, "Кеш файлов очищен");
   });
   els.settingsDetailBody.querySelector("[data-action='clear-saved-session']")?.addEventListener("click", () => {
@@ -3460,12 +3843,16 @@ function bindPrivacyControls() {
     setStatus(els.chatStatus, "Сохраненная сессия очищена");
   });
   els.settingsDetailBody.querySelector("[data-action='clear-local-data']")?.addEventListener("click", () => {
-    state.fileData.clear();
+    clearFileDataCache();
     clearLocalSession();
     setStatus(els.chatStatus, "Локальные данные очищены");
   });
   els.settingsDetailBody.querySelector("[data-action='lock-interface']")?.addEventListener("click", () => {
     clearLocalSession();
+    clearFileDataCache();
+    draftFiles.forEach((file) => revokeManagedObjectUrl(file.objectUrl));
+    draftFiles = [];
+    shutdownCryptoWorker();
     showScreen("auth");
     setStatus(els.authStatus, "Интерфейс заблокирован. Войдите снова.");
   });
@@ -3555,6 +3942,20 @@ els.settingsDetailCloseButton.addEventListener("click", closeSettingsModal);
 
 function openPeerProfileModal(chat) {
   if (!chat) return;
+  els.peerProfileName.textContent = "";
+  els.peerProfileAvatar.removeAttribute("style");
+  els.peerProfileAvatar.textContent = "";
+  els.peerProfileStatusDot.classList.add("hidden");
+  els.peerProfileInfo.querySelector(".peerProfileSkeleton")?.remove();
+  [...els.peerProfileInfo.children].forEach((row) => row.classList.add("hidden"));
+  els.peerProfileInfo.insertAdjacentHTML("beforeend", `<div class="peerProfileSkeleton">${profileSkeletonHtml()}</div>`);
+  els.peerShared.classList.add("hidden");
+  showAnimatedElement(els.peerProfileModal);
+  requestAnimationFrame(() => renderPeerProfileContent(chat));
+}
+
+function renderPeerProfileContent(chat) {
+  els.peerProfileInfo.querySelector(".peerProfileSkeleton")?.remove();
   applyAvatar(els.peerProfileAvatar, chat.avatar, chat.avatarShape);
   els.peerProfileStatusDot.classList.toggle("dnd", chat.presenceMode === "dnd");
   els.peerProfileStatusDot.classList.toggle("hidden", !chat.presenceMode);
@@ -3570,7 +3971,6 @@ function openPeerProfileModal(chat) {
   els.peerProfileStatusRow.classList.toggle("hidden", !statusText);
   els.peerProfileStatus.textContent = statusText;
   renderPeerShared(chat);
-  showAnimatedElement(els.peerProfileModal);
 }
 
 function sharedSourceMessages(chat) {
@@ -3611,13 +4011,14 @@ function renderPeerSharedCategory(section, items, renderer, active) {
 function sharedFileItem({ file }) {
   const node = document.createElement("a");
   node.className = "peerSharedItem";
-  node.href = file.dataUrl || "#";
+  const sourceUrl = fileDownloadUrl(file);
+  node.href = sourceUrl;
   node.download = file.name || "file";
   node.innerHTML = `
     <span class="peerSharedIcon"><i class="fa-solid ${isImageFile(file) ? "fa-image" : isVideoFile(file) ? "fa-video" : "fa-file"}"></i></span>
     <span><strong>${escapeHtml(file.name || "Файл")}</strong><small>${escapeHtml(formatFileSize(file.size || 0))}</small></span>
   `;
-  if (!file.dataUrl) node.removeAttribute("href");
+  if (!fileDisplayUrl(file)) node.removeAttribute("href");
   return node;
 }
 
@@ -3629,7 +4030,7 @@ function sharedMediaItem({ file }) {
     <span class="peerSharedIcon"><i class="fa-solid ${isVideoFile(file) ? "fa-video" : "fa-image"}"></i></span>
     <span><strong>${escapeHtml(file.name || (isVideoFile(file) ? "Видео" : "Изображение"))}</strong><small>${escapeHtml(formatFileSize(file.size || 0))}</small></span>
   `;
-  if (file.dataUrl && (isImageFile(file) || isVideoFile(file))) {
+  if (fileDisplayUrl(file) && (isImageFile(file) || isVideoFile(file))) {
     node.addEventListener("click", () => openMediaViewer(file));
   }
   return node;
@@ -3830,6 +4231,8 @@ els.searchForm.addEventListener("submit", async (event) => {
 
   try {
     setStatus(els.chatStatus, "");
+    els.searchResult.innerHTML = searchSkeletonHtml(2);
+    showSearchResult();
     const peer = await lookup(username);
     if (hasChatWithPeer(peer)) {
       els.searchResult.textContent = "Этот чат уже есть в списке";
@@ -3860,6 +4263,8 @@ els.searchInput.addEventListener("input", () => {
 
   searchTimer = setTimeout(async () => {
     try {
+      els.searchResult.innerHTML = searchSkeletonHtml(3);
+      showSearchResult();
       const result = await searchUsers(query);
       if (els.searchInput.value.trim() !== query) return;
       renderSearchResults(result.users || []);
@@ -3872,7 +4277,7 @@ els.searchInput.addEventListener("input", () => {
 
 async function sendEncryptedMessage(chat, payload) {
   const securedChat = await ensureDirectConversation(chat);
-  const box = await encryptPayload(payload, state.privateKey, securedChat.publicKey, securedChat.conversationId);
+  const box = await encryptPayloadMaybeWorker(payload, state.privateKey, securedChat.publicKey, securedChat.conversationId);
   await api("/api/messages/send", {
     method: "POST",
     body: JSON.stringify({ conversation_id: securedChat.conversationId, box }),
@@ -3883,6 +4288,7 @@ async function sendEncryptedFile(chat, payload, file, options = {}) {
   const securedChat = await ensureDirectConversation(chat);
   options.onProgress?.(18);
   if (options.signal?.aborted) throw new DOMException("Upload canceled", "AbortError");
+  const encryptionFile = await fileForEncryption(file);
   const fileId = options.fileId || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
   const messagePayload = {
     ...payload,
@@ -3891,12 +4297,14 @@ async function sendEncryptedFile(chat, payload, file, options = {}) {
       name: file.name,
       mimeType: file.mimeType,
       size: file.size,
+      width: file.width || null,
+      height: file.height || null,
     },
   };
   options.onProgress?.(34);
   const [messageBox, fileBox] = await Promise.all([
-    encryptPayload(messagePayload, state.privateKey, securedChat.publicKey, securedChat.conversationId),
-    encryptFileData(file, state.privateKey, securedChat.publicKey, securedChat.conversationId, fileId),
+    encryptPayloadMaybeWorker(messagePayload, state.privateKey, securedChat.publicKey, securedChat.conversationId),
+    encryptFileDataMaybeWorker(encryptionFile, state.privateKey, securedChat.publicKey, securedChat.conversationId, fileId),
   ]);
   options.onProgress?.(72);
   if (options.signal?.aborted) throw new DOMException("Upload canceled", "AbortError");
@@ -3913,7 +4321,7 @@ async function sendEncryptedFile(chat, payload, file, options = {}) {
   });
   options.onProgress?.(96);
   if (!privacySettings().media.noLongFileCache) {
-    state.fileData.set(fileId, file.dataUrl);
+    state.fileData.set(fileId, file.objectUrl || file.dataUrl);
   }
   return { ...result, fileId };
 }
@@ -3951,6 +4359,7 @@ async function sendEncryptedFileChunked(chat, payload, file, options = {}) {
   const securedChat = await ensureDirectConversation(chat);
   options.onProgress?.(14);
   if (options.signal?.aborted) throw new DOMException("Upload canceled", "AbortError");
+  const encryptionFile = await fileForEncryption(file);
   const fileId = options.fileId || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
   const messagePayload = {
     ...payload,
@@ -3959,11 +4368,13 @@ async function sendEncryptedFileChunked(chat, payload, file, options = {}) {
       name: file.name,
       mimeType: file.mimeType,
       size: file.size,
+      width: file.width || null,
+      height: file.height || null,
     },
   };
-  const messageBox = await encryptPayload(messagePayload, state.privateKey, securedChat.publicKey, securedChat.conversationId);
+  const messageBox = await encryptPayloadMaybeWorker(messagePayload, state.privateKey, securedChat.publicKey, securedChat.conversationId);
   options.onProgress?.(26);
-  const fileBox = await encryptFileDataBytes(file, state.privateKey, securedChat.publicKey, securedChat.conversationId, fileId);
+  const fileBox = await encryptFileDataBytesMaybeWorker(encryptionFile, state.privateKey, securedChat.publicKey, securedChat.conversationId, fileId);
   options.onProgress?.(42);
   if (options.signal?.aborted) throw new DOMException("Upload canceled", "AbortError");
   const upload = await api("/api/files/upload/start", {
@@ -3990,7 +4401,7 @@ async function sendEncryptedFileChunked(chat, payload, file, options = {}) {
   });
   options.onProgress?.(98);
   if (!privacySettings().media.noLongFileCache) {
-    state.fileData.set(fileId, file.dataUrl);
+    state.fileData.set(fileId, file.objectUrl || file.dataUrl);
   }
   return { ...result, fileId };
 }
@@ -4007,13 +4418,16 @@ async function addDraftFiles(files) {
       setStatus(els.chatStatus, `Файл слишком большой. Максимум ${formatFileSize(MAX_FILE_BYTES)}`, true);
       continue;
     }
-    accepted.push({
+    const preparedFile = {
       id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
       name: file.name,
       mimeType: file.type || "application/octet-stream",
       size: file.size,
+      objectUrl: createManagedObjectUrl(file),
       dataUrl: await fileToDataUrl(file),
-    });
+    };
+    Object.assign(preparedFile, await mediaDimensionsFromUrl(preparedFile));
+    accepted.push(preparedFile);
   }
 
   if (!accepted.length) return;
@@ -4060,7 +4474,11 @@ function updatePendingUpload(localId, patch) {
   if (progressOverlay && Number.isFinite(progress)) {
     progressOverlay.style.setProperty("--upload-progress", `${Math.max(0, Math.min(100, progress)) * 3.6}deg`);
   }
-  if (progressOverlay && Object.keys(patch).every((key) => key === "progress")) {
+  if (progressOverlay && Object.keys(patch).every((key) => key === "progress" || key === "status")) {
+    const mediaContent = uploadBubble.querySelector(".imageMessage");
+    if (mediaContent && patch.status) {
+      mediaContent.classList.toggle("uploadingMedia", patch.status !== "sent");
+    }
     return;
   }
   renderActiveChatWhenUseful({ force: true, preserveScroll: true, stickToBottom: isMessagesNearBottom() });
@@ -4070,6 +4488,11 @@ function removePendingUpload(localId) {
   const pending = pendingUploads.get(localId);
   if (pending?.uploadId) cancelChunkUpload(pending.uploadId);
   pendingUploads.delete(localId);
+  const pendingMessage = state.messages.find((message) => message.id === localId);
+  const objectUrl = pendingMessage?.payload?.file?.objectUrl;
+  if (objectUrl && ![...state.fileData.values()].includes(objectUrl)) {
+    revokeManagedObjectUrl(objectUrl);
+  }
   state.messages = state.messages.filter((message) => message.id !== localId);
   renderChatList();
   renderActiveChatWhenUseful({ force: true, preserveScroll: true });
@@ -4098,6 +4521,9 @@ async function sendOptimisticVideoFile(chat, payload, file) {
         name: file.name,
         mimeType: file.mimeType,
         size: file.size,
+        width: file.width || null,
+        height: file.height || null,
+        objectUrl: file.objectUrl,
         dataUrl: file.dataUrl,
       },
       upload: {
@@ -4109,7 +4535,9 @@ async function sendOptimisticVideoFile(chat, payload, file) {
   state.messages.push(optimisticMessage);
   ensureChat({ userId: chat.userId, lastText: "Видео", lastAt: createdAt });
   renderChatList();
-  renderActiveChatWhenUseful({ force: true, preserveScroll: false, stickToBottom: true });
+  if (!patchActiveChatMessage(optimisticMessage, { wasNearBottom: true, stickToBottom: true })) {
+    renderActiveChatWhenUseful({ force: true, preserveScroll: false, stickToBottom: true });
+  }
   try {
     const result = await sendEncryptedFileChunked(chat, payload, file, {
       fileId,
@@ -4122,9 +4550,10 @@ async function sendOptimisticVideoFile(chat, payload, file) {
     });
     updatePendingUpload(localId, { progress: 100, status: "sent" });
     window.setTimeout(() => {
+      if (isChatSocketConnected() && state.messages.some((message) => message.id === localId)) return;
       pendingUploads.delete(localId);
       removePendingUpload(localId);
-      loadMessages({ preserveScroll: true, stickToBottom: true }).catch(() => {});
+      refreshMessagesIfSocketUnavailable({ preserveScroll: true, stickToBottom: true }).catch(() => {});
     }, 220);
     return result;
   } catch (error) {
@@ -4177,7 +4606,7 @@ async function sendFileMessage(file) {
     }
     clearComposerMode();
     setStatus(els.chatStatus, "");
-    await loadMessages({ preserveScroll: false, stickToBottom: true });
+    await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
   } catch (error) {
     setStatus(els.chatStatus, error.message, true);
   }
@@ -4346,7 +4775,7 @@ async function sendRecordedVoice(chat) {
   await sendEncryptedMessage(chat, payload);
   clearComposerMode();
   setStatus(els.chatStatus, "");
-  await loadMessages({ preserveScroll: false, stickToBottom: true });
+  await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
 }
 
 els.messageForm.addEventListener("submit", async (event) => {
@@ -4387,7 +4816,7 @@ els.messageForm.addEventListener("submit", async (event) => {
       resizeMessageInput();
       clearComposerMode();
       setStatus(els.chatStatus, "");
-      await loadMessages({ preserveScroll: false, stickToBottom: true });
+      await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
       return;
     }
 
@@ -4399,7 +4828,7 @@ els.messageForm.addEventListener("submit", async (event) => {
         edited: true,
       };
       const securedChat = await ensureDirectConversation(chat);
-      const box = await encryptPayload(
+      const box = await encryptPayloadMaybeWorker(
         payload,
         state.privateKey,
         editingMessage.peer_public_key || securedChat.publicKey,
@@ -4413,7 +4842,7 @@ els.messageForm.addEventListener("submit", async (event) => {
       resizeMessageInput();
       clearComposerMode();
       setStatus(els.chatStatus, "Сообщение изменено");
-      await loadMessages({ preserveScroll: false, stickToBottom: true });
+      await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
       return;
     }
 
@@ -4428,7 +4857,7 @@ els.messageForm.addEventListener("submit", async (event) => {
     els.messageText.value = "";
     resizeMessageInput();
     setStatus(els.chatStatus, "");
-    await loadMessages({ preserveScroll: false, stickToBottom: true });
+    await refreshMessagesIfSocketUnavailable({ preserveScroll: false, stickToBottom: true });
   } catch (error) {
     setStatus(els.chatStatus, error.message, true);
   }
@@ -4523,7 +4952,11 @@ filePicker.addEventListener("change", async () => {
 attachmentDraftPanel.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-draft-id]");
   if (!button) return;
-  draftFiles = draftFiles.filter((item) => item.id !== button.dataset.draftId);
+  draftFiles = draftFiles.filter((item) => {
+    const shouldRemove = item.id === button.dataset.draftId;
+    if (shouldRemove) revokeManagedObjectUrl(item.objectUrl);
+    return !shouldRemove;
+  });
   renderAttachmentDrafts();
 });
 
@@ -4591,19 +5024,23 @@ els.voiceButton.addEventListener("click", () => {
 
 async function decryptMessageItem(item) {
   const peerPublic = item.peer_public_key;
-  const payload = await decryptPayload(item.box, state.privateKey, peerPublic, {
+  const payload = await decryptPayloadMaybeWorker(item.box, state.privateKey, peerPublic, {
     conversationId: item.conversation_id,
   });
   if (payload.type === "file" && payload.file?.id) {
-    try {
-      payload.file.dataUrl = await loadEncryptedFile(
-        payload.file,
-        state.privateKey,
-        peerPublic,
-        item.conversation_id,
-      );
-    } catch (_error) {
-      payload.file.loadError = true;
+    if (isImageFile(payload.file) || isVideoFile(payload.file)) {
+      payload.file.lazy = true;
+    } else {
+      try {
+        payload.file.objectUrl = await loadEncryptedFile(
+          payload.file,
+          state.privateKey,
+          peerPublic,
+          item.conversation_id,
+        );
+      } catch (_error) {
+        payload.file.loadError = true;
+      }
     }
   }
   const peerUsername = item.direction === "out" ? payload.recipientUsername : payload.senderUsername;
@@ -4625,14 +5062,181 @@ async function decryptMessageItem(item) {
   return { ...item, payload, peerUsername, peerName };
 }
 
+function cleanupEmptyMessageGroup(node) {
+  const group = node?.closest?.(".messageGroup");
+  if (group && !group.querySelector(".bubble")) {
+    group.remove();
+  }
+}
+
+function removeRenderedMessageNode(messageId) {
+  const node = els.messages.querySelector(`[data-message-id="${CSS.escape(String(messageId))}"]`);
+  if (!node) return false;
+  const group = node.closest(".messageGroup");
+  node.remove();
+  if (group && !group.querySelector(".bubble")) {
+    group.remove();
+  }
+  return true;
+}
+
+function patchActiveChatMessage(message, options = {}) {
+  const chat = state.chats.get(state.activeChatId);
+  if (!chat || message.peer_id !== chat.userId || chatSearch.active) return false;
+
+  const wasNearBottom = options.wasNearBottom ?? isMessagesNearBottom();
+  const previousScrollHeight = els.messages.scrollHeight;
+  const activeMessages = state.messages.filter((item) => item.peer_id === chat.userId);
+  const messageIndex = activeMessages.findIndex((item) => item.id === message.id);
+  const nextMessage = activeMessages[messageIndex + 1];
+  const existingNode = els.messages.querySelector(`[data-message-id="${CSS.escape(String(message.id))}"]`);
+  const shouldStickToBottom = Boolean(options.stickToBottom || wasNearBottom);
+
+  for (const removedId of options.removedMessageIds || []) {
+    removeRenderedMessageNode(removedId);
+  }
+
+  if (existingNode) {
+    const nextNode = createMessageBubble(message);
+    existingNode.replaceWith(nextNode);
+    cleanupEmptyMessageGroup(existingNode);
+  } else {
+    if (nextMessage) return false;
+    const directionClass = message.direction === "out" ? "out" : "in";
+    let group = els.messages.lastElementChild?.classList?.contains("messageGroup")
+      && els.messages.lastElementChild.classList.contains(directionClass)
+      ? els.messages.lastElementChild
+      : null;
+    if (!group) {
+      group = document.createElement("section");
+      group.className = `messageGroup ${directionClass}`;
+      els.messages.append(group);
+    }
+    group.append(createMessageBubble(message));
+  }
+
+  updateChatSearchPanel(activeMessages.length, getChatSearchMatches(activeMessages));
+  if (shouldStickToBottom) {
+    els.messages.scrollTop = els.messages.scrollHeight;
+  } else {
+    els.messages.scrollTop += els.messages.scrollHeight - previousScrollHeight;
+  }
+  lastActiveChatRenderSignature = activeChatRenderSignature();
+  pendingActiveChatRender = false;
+  return true;
+}
+
+let lazyMediaObserver = null;
+
+function isLazyPreviewMedia(message) {
+  const file = message?.payload?.file;
+  return message?.payload?.type === "file"
+    && file?.id
+    && !fileDisplayUrl(file)
+    && !file.loadError
+    && privacySettings().media.previewMedia
+    && (isImageFile(file) || isVideoFile(file));
+}
+
+function getLazyMediaObserver() {
+  if (lazyMediaObserver) return lazyMediaObserver;
+  lazyMediaObserver = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (!entry.isIntersecting) return;
+      lazyMediaObserver.unobserve(entry.target);
+      const messageId = entry.target.dataset.lazyMediaMessageId;
+      loadVisibleMessageMedia(messageId).catch((error) => {
+        setStatus(els.chatStatus, error.message || "Не удалось загрузить медиа", true);
+      });
+    });
+  }, {
+    root: els.messages,
+    rootMargin: "260px 0px",
+    threshold: 0.01,
+  });
+  return lazyMediaObserver;
+}
+
+function observeLazyMediaBubble(bubble, message) {
+  if (!isLazyPreviewMedia(message)) return;
+  const placeholder = bubble.querySelector("[data-lazy-media-message-id]");
+  if (!placeholder) return;
+  if (!("IntersectionObserver" in window)) {
+    loadVisibleMessageMedia(message.id).catch((error) => {
+      setStatus(els.chatStatus, error.message || "Не удалось загрузить медиа", true);
+    });
+    return;
+  }
+  getLazyMediaObserver().observe(placeholder);
+}
+
+async function loadVisibleMessageMedia(messageId) {
+  if (!messageId) return;
+  let targetMessage = state.messages.find((message) => message.id === messageId);
+  if (!isLazyPreviewMedia(targetMessage)) return;
+  const file = targetMessage.payload.file;
+  const bubble = els.messages.querySelector(`[data-message-id="${CSS.escape(String(messageId))}"]`);
+  bubble?.querySelector(".mediaLazyPlaceholder")?.classList.add("loading");
+  try {
+    const objectUrl = await loadEncryptedFile(
+      file,
+      state.privateKey,
+      targetMessage.peer_public_key,
+      targetMessage.conversation_id,
+    );
+    let updatedMessage = null;
+    state.messages = state.messages.map((message) => {
+      if (message.id !== messageId) return message;
+      updatedMessage = {
+        ...message,
+        payload: {
+          ...message.payload,
+          file: {
+            ...message.payload.file,
+            objectUrl,
+            lazy: false,
+            loadError: false,
+          },
+        },
+      };
+      return updatedMessage;
+    });
+    if (updatedMessage && !patchActiveChatMessage(updatedMessage, { wasNearBottom: isMessagesNearBottom() })) {
+      renderActiveChatWhenUseful({ preserveScroll: true });
+    }
+  } catch (_error) {
+    state.messages = state.messages.map((message) => {
+      if (message.id !== messageId) return message;
+      return {
+        ...message,
+        payload: {
+          ...message.payload,
+          file: {
+            ...message.payload.file,
+            lazy: false,
+            loadError: true,
+          },
+        },
+      };
+    });
+    targetMessage = state.messages.find((message) => message.id === messageId);
+    if (targetMessage && !patchActiveChatMessage(targetMessage, { wasNearBottom: isMessagesNearBottom() })) {
+      renderActiveChatWhenUseful({ preserveScroll: true });
+    }
+  }
+}
+
 async function upsertSocketMessage(item, options = {}) {
   const wasNearBottom = isMessagesNearBottom();
   const message = await decryptMessageItem(item);
   const deliveredFileId = message.payload?.file?.id;
+  const removedMessageIds = [];
   if (deliveredFileId) {
-    state.messages = state.messages.filter((existing) => (
-      !(existing.payload?.upload && existing.payload?.file?.id === deliveredFileId)
-    ));
+    state.messages = state.messages.filter((existing) => {
+      const shouldRemove = existing.payload?.upload && existing.payload?.file?.id === deliveredFileId;
+      if (shouldRemove) removedMessageIds.push(existing.id);
+      return !shouldRemove;
+    });
     for (const [localId] of pendingUploads) {
       if (!state.messages.some((existing) => existing.id === localId)) {
         pendingUploads.delete(localId);
@@ -4647,10 +5251,89 @@ async function upsertSocketMessage(item, options = {}) {
   }
   state.messages.sort((a, b) => a.created_at - b.created_at);
   renderChatList();
-  renderActiveChatWhenUseful({
-    preserveScroll: !options.stickToBottom,
-    stickToBottom: Boolean(options.stickToBottom || wasNearBottom),
+  if (!patchActiveChatMessage(message, {
+    removedMessageIds,
+    wasNearBottom,
+    stickToBottom: Boolean(options.stickToBottom),
+  })) {
+    renderActiveChatWhenUseful({
+      preserveScroll: !options.stickToBottom,
+      stickToBottom: Boolean(options.stickToBottom || wasNearBottom),
+    });
+  }
+}
+
+function updateMessagePagination(result, options = {}) {
+  const peerId = result.pagination?.peer_id || options.peerId;
+  if (!peerId) return;
+  const existing = state.messagePages.get(peerId) || {};
+  state.messagePages.set(peerId, {
+    ...existing,
+    hasMore: Boolean(result.pagination?.has_more),
+    oldestAt: result.pagination?.oldest_at ?? existing.oldestAt ?? null,
+    loaded: true,
+    loading: false,
   });
+}
+
+function mergeLoadedMessages(decrypted, options = {}) {
+  const pendingMessages = state.messages.filter((message) => message.payload?.upload);
+  const deliveredFileIds = new Set(decrypted.map((message) => message.payload?.file?.id).filter(Boolean));
+  let baseMessages = state.messages;
+  if (options.peerId && !options.before) {
+    baseMessages = state.messages.filter((message) => message.peer_id !== options.peerId);
+  }
+  const byId = new Map();
+  [...baseMessages, ...decrypted, ...pendingMessages.filter((message) => !deliveredFileIds.has(message.payload?.file?.id))]
+    .forEach((message) => {
+      byId.set(message.id, message);
+    });
+  state.messages = [...byId.values()].sort((a, b) => a.created_at - b.created_at);
+}
+
+function messagesPageFor(peerId) {
+  return state.messagePages.get(peerId) || {
+    hasMore: true,
+    oldestAt: null,
+    loaded: false,
+    loading: false,
+  };
+}
+
+async function ensureChatMessagesLoaded(peerId) {
+  if (!peerId) return;
+  const page = messagesPageFor(peerId);
+  if (page.loaded || page.loading) return;
+  state.messagePages.set(peerId, { ...page, loading: true });
+  try {
+    await loadMessages({ peerId, preserveScroll: false, stickToBottom: true });
+  } finally {
+    const latest = messagesPageFor(peerId);
+    state.messagePages.set(peerId, { ...latest, loading: false });
+  }
+}
+
+async function loadOlderMessages(peerId) {
+  if (!peerId || chatSearch.active) return;
+  const page = messagesPageFor(peerId);
+  if (!page.loaded || !page.hasMore || page.loading || !page.oldestAt) return;
+  const previousScrollHeight = els.messages.scrollHeight;
+  const previousScrollTop = els.messages.scrollTop;
+  state.messagePages.set(peerId, { ...page, loading: true });
+  try {
+    await loadMessages({
+      peerId,
+      before: page.oldestAt,
+      preserveScroll: true,
+      prepend: true,
+    });
+    requestAnimationFrame(() => {
+      els.messages.scrollTop = els.messages.scrollHeight - previousScrollHeight + previousScrollTop;
+    });
+  } finally {
+    const latest = messagesPageFor(peerId);
+    state.messagePages.set(peerId, { ...latest, loading: false });
+  }
 }
 
 async function loadMessages(options = {}) {
@@ -4663,53 +5346,21 @@ async function loadMessages(options = {}) {
   );
   const shouldDetectNewReactions = state.messages.length > 0;
   try {
-    const result = await api("/api/messages");
+    const params = new URLSearchParams();
+    params.set("limit", String(options.limit || MESSAGE_PAGE_SIZE));
+    if (options.peerId) params.set("peer_id", options.peerId);
+    if (options.before) params.set("before", String(options.before));
+    const result = await api(`/api/messages?${params.toString()}`);
     const decrypted = [];
     for (const item of result.messages) {
       try {
-        const peerPublic = item.peer_public_key;
-        const payload = await decryptPayload(item.box, state.privateKey, peerPublic, {
-          conversationId: item.conversation_id,
-        });
-        if (payload.type === "file" && payload.file?.id) {
-          try {
-            payload.file.dataUrl = await loadEncryptedFile(
-              payload.file,
-              state.privateKey,
-              peerPublic,
-              item.conversation_id,
-            );
-          } catch (_error) {
-            payload.file.loadError = true;
-          }
-        }
-        const peerUsername = item.direction === "out" ? payload.recipientUsername : payload.senderUsername;
-        const peerName = item.direction === "out" ? payload.recipientName : payload.senderName;
-        ensureChat(applyPublicProfileToChat({
-          userId: item.peer_id,
-          username: peerUsername || item.peer_id,
-          displayName: peerName,
-          conversationId: item.conversation_id,
-          publicKey: item.peer_public_key,
-          presence: item.peer_presence,
-          avatar: item.direction === "out" ? undefined : payload.senderAvatar,
-          avatarShape: item.direction === "out" ? undefined : payload.senderAvatarShape,
-          presenceMode: item.direction === "out" ? undefined : payload.senderPresenceMode,
-          description: item.direction === "out" ? undefined : payload.senderDescription,
-          lastText: chatPreviewText(payload),
-          lastAt: item.created_at,
-        }, item.peer_public_profile || {}));
-        decrypted.push({ ...item, payload, peerUsername, peerName });
+        decrypted.push(await decryptMessageItem(item));
       } catch (_error) {
         decrypted.push({ ...item, payload: { text: "[не удалось расшифровать]" } });
       }
     }
-    const pendingMessages = state.messages.filter((message) => message.payload?.upload);
-    const deliveredFileIds = new Set(decrypted.map((message) => message.payload?.file?.id).filter(Boolean));
-    state.messages = [
-      ...decrypted,
-      ...pendingMessages.filter((message) => !deliveredFileIds.has(message.payload?.file?.id)),
-    ].sort((a, b) => a.created_at - b.created_at);
+    mergeLoadedMessages(decrypted, options);
+    updateMessagePagination(result, options);
     if (shouldDetectNewReactions) {
       state.messages.forEach((message) => {
         (message.reactions || []).forEach((reaction) => {
@@ -4765,7 +5416,10 @@ function renderChatList() {
     button.className = `chatItem ${chat.userId === state.activeChatId ? "active" : ""} ${chat.pinnedAt ? "pinned" : ""}`;
     button.innerHTML = `
       ${avatarHtml(chat.avatar, "avatarSmall", chat.avatarShape, chat.presenceMode)}
-      <strong>${escapeHtml(chatTitle(chat))}</strong>
+      <span class="chatNameLine">
+        <strong>${escapeHtml(chatTitle(chat))}</strong>
+        ${chat.mutedAt ? '<i class="fa-regular fa-bell-slash chatMutedIcon" aria-label="Уведомления отключены"></i>' : ""}
+      </span>
       ${latestAt ? `<span class="chatLastMeta">${chatListReadReceiptHtml(latestMessage)}<time>${timeOnly(latestAt)}</time></span>` : ""}
       <span class="chatPreviewLine">
         <span class="chatPreviewText">${chat.lastText ? escapeHtml(chat.lastText) : "Чат открыт"}</span>
@@ -4788,8 +5442,9 @@ function renderChatList() {
       }
       state.activeChatId = chat.userId;
       renderChatList();
-      renderActiveChat();
+      renderActiveChat({ loading: !messagesPageFor(chat.userId).loaded });
       openActiveChatOnMobile();
+      ensureChatMessagesLoaded(chat.userId).catch((error) => setStatus(els.chatStatus, error.message, true));
       if (pendingForwardMessages.length) {
         try {
           await forwardPendingMessagesToChat(chat);
@@ -4801,6 +5456,203 @@ function renderChatList() {
     });
     els.chatList.append(button);
   }
+}
+
+function createMessageBubble(message) {
+  const bubble = document.createElement("article");
+  const isSelected = selectedMessageIds.has(message.id);
+  const isSearchTarget = chatSearch.active && chatSearch.currentMessageId === message.id;
+  bubble.className = `bubble ${selectionMode ? "selectable" : ""} ${isSelected ? "selected" : ""} ${isSearchTarget ? "searchTarget" : ""}`;
+  bubble.dataset.messageId = message.id;
+  bubble.addEventListener("contextmenu", (event) => showMessageContextMenu(event, message));
+  bindMobileMessageLongPress(bubble, message);
+  bubble.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    toggleMessageSelection(message);
+  });
+  if (selectionMode) {
+    const selectButton = document.createElement("button");
+    selectButton.type = "button";
+    selectButton.className = `messageSelectToggle ${isSelected ? "checked" : ""}`;
+    selectButton.title = isSelected ? "Снять выбор" : "Выбрать сообщение";
+    selectButton.innerHTML = isSelected ? '<i class="fa-solid fa-check"></i>' : "";
+    selectButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleMessageSelection(message);
+    });
+    bubble.append(selectButton);
+  }
+  const bubbleInner = document.createElement("div");
+  bubbleInner.className = "bubbleInner";
+  bubble.append(bubbleInner);
+  if (message.payload.replyTo) {
+    const reply = document.createElement("div");
+    reply.className = "replyInMessage";
+    reply.innerHTML = `
+      <strong>${escapeHtml(message.payload.replyTo.author || "Сообщение")}</strong>
+      <span>${escapeHtml(message.payload.replyTo.preview || "")}</span>
+    `;
+    bubbleInner.append(reply);
+  }
+  const messageMain = document.createElement("div");
+  messageMain.className = "messageMain";
+  const content = document.createElement("div");
+  content.className = "messageContent";
+  const filePayload = message.payload.file;
+  const isPreviewMedia = message.payload.type === "file"
+    && filePayload
+    && privacySettings().media.previewMedia
+    && (isImageFile(filePayload) || isVideoFile(filePayload));
+  if (message.payload.type === "voice" && message.payload.voice?.dataUrl) {
+    const voice = message.payload.voice;
+    const duration = voice.duration || 0;
+    const hasUnlistenedDot = shouldShowVoiceUnlistenedDot(message);
+    content.classList.add("voiceMessage");
+    content.dataset.voiceDuration = String(duration);
+    content.innerHTML = `
+      <button class="voicePlayButton" type="button" title="Прослушать"><i class="fa-solid fa-play"></i></button>
+      <div class="voiceBody">
+        <div class="voiceWaveform">${voiceWaveformHtml(voice.waveform || Math.round(duration))}</div>
+        <div class="voiceInfo"><span>${formatDuration(duration)}</span>${hasUnlistenedDot ? '<i class="voiceUnlistenedDot" aria-hidden="true"></i>' : ""}</div>
+      </div>
+      <audio preload="metadata" src="${escapeHtml(voice.dataUrl)}"></audio>
+    `;
+    const voiceAudio = content.querySelector("audio");
+    const voiceButton = content.querySelector(".voicePlayButton");
+    const voiceIcon = voiceButton.querySelector("i");
+    voiceButton.addEventListener("click", () => {
+      if (voiceAudio.paused) {
+        voiceAudio.play().catch(() => setStatus(els.chatStatus, "Не удалось воспроизвести голосовое сообщение", true));
+      } else {
+        voiceAudio.pause();
+      }
+    });
+    voiceAudio.addEventListener("play", () => {
+      voiceIcon.className = "fa-solid fa-pause";
+      content.classList.add("playing");
+      markVoiceListened(message).catch(() => {});
+      if (message.direction === "in") {
+        content.querySelector(".voiceUnlistenedDot")?.remove();
+        message.voice_listened_by_me = true;
+      }
+      updateVoicePlaybackProgress(content, voiceAudio);
+    });
+    voiceAudio.addEventListener("timeupdate", () => {
+      updateVoicePlaybackProgress(content, voiceAudio);
+    });
+    voiceAudio.addEventListener("pause", () => {
+      voiceIcon.className = "fa-solid fa-play";
+      content.classList.remove("playing");
+      updateVoicePlaybackProgress(content, voiceAudio);
+    });
+    voiceAudio.addEventListener("ended", () => {
+      voiceAudio.currentTime = 0;
+      voiceIcon.className = "fa-solid fa-play";
+      content.classList.remove("playing");
+      updateVoicePlaybackProgress(content, voiceAudio);
+    });
+    voiceAudio.addEventListener("error", () => {
+      setStatus(els.chatStatus, "Не удалось воспроизвести голосовое сообщение", true);
+    });
+  } else if (message.payload.type === "file" && isPreviewMedia) {
+    const file = message.payload.file;
+    const caption = message.payload.text || "";
+    const upload = message.payload.upload;
+    const uploadProgress = Math.max(0, Math.min(100, Number(upload?.progress || 0)));
+    const sourceUrl = fileDisplayUrl(file);
+    content.classList.add("imageMessage");
+    content.classList.toggle("videoMessage", isVideoFile(file));
+    content.classList.toggle("uploadingMedia", Boolean(upload && upload.status !== "sent"));
+    content.classList.toggle("lazyMediaMessage", Boolean(!sourceUrl && !file.loadError));
+    bubble.classList.add("bubble--media");
+    messageMain.classList.add("messageMain--media");
+    messageMain.classList.toggle("messageMain--caption", Boolean(caption));
+    if (sourceUrl) {
+      const previewTag = upload ? "div" : "button";
+      content.innerHTML = `
+        <${previewTag} class="imagePreviewButton" ${mediaAspectRatioStyle(file)} ${upload ? "" : `type="button" title="${isVideoFile(file) ? "Открыть видео" : "Открыть изображение"}"`}>
+          ${
+            isVideoFile(file)
+              ? upload
+                ? `<video src="${escapeHtml(sourceUrl)}" preload="metadata" muted playsinline></video><span class="uploadProgressOverlay" style="--upload-progress:${uploadProgress * 3.6}deg"><span class="uploadProgressRing"></span><button class="uploadCancelButton" type="button" data-cancel-upload="${escapeHtml(message.id)}" title="Отменить отправку"><i class="fa-solid fa-xmark"></i></button></span>`
+                : `<video src="${escapeHtml(sourceUrl)}" preload="metadata" muted playsinline></video><span class="videoPlayOverlay"><i class="fa-solid fa-play"></i></span>`
+              : `<img src="${escapeHtml(sourceUrl)}" alt="${escapeHtml(file.name || "Изображение")}" loading="lazy" />`
+          }
+          ${caption ? `<span class="imageCaption">${escapeHtml(caption)}</span>` : ""}
+        </${previewTag}>
+      `;
+      if (!upload) {
+        content.querySelector(".imagePreviewButton").addEventListener("click", () => openMediaViewer(file));
+      }
+    } else if (file.loadError) {
+      content.innerHTML = `
+        <div class="imagePreviewButton mediaLazyPlaceholder mediaLazyPlaceholder--error" ${mediaAspectRatioStyle(file)}>
+          <span class="mediaLazyLoader"><span>✕</span></span>
+          ${caption ? `<span class="imageCaption">${escapeHtml(caption)}</span>` : ""}
+        </div>
+      `;
+    } else {
+      content.innerHTML = `
+        <div class="imagePreviewButton mediaLazyPlaceholder mediaSkeletonPreview" ${mediaAspectRatioStyle(file)} data-lazy-media-message-id="${escapeHtml(message.id)}">
+          ${caption ? `<span class="imageCaption">${escapeHtml(caption)}</span>` : ""}
+        </div>
+      `;
+    }
+  } else if (message.payload.type === "file" && fileDisplayUrl(message.payload.file)) {
+    const file = message.payload.file;
+    const sourceUrl = fileDownloadUrl(file);
+    content.classList.add("fileMessage");
+    content.innerHTML = `
+      <span class="fileIcon"><i class="fa-solid fa-file"></i></span>
+      <span class="fileDetails">
+        <strong>${escapeHtml(file.name || "Файл")}</strong>
+        <span>${escapeHtml(formatFileSize(file.size || 0))}</span>
+      </span>
+      <a class="fileDownloadButton" href="${escapeHtml(sourceUrl)}" download="${escapeHtml(file.name || "file")}" title="Скачать">
+        <i class="fa-solid fa-download"></i>
+      </a>
+    `;
+    if (message.payload.text) {
+      content.insertAdjacentHTML("beforeend", `<p class="fileCaption">${escapeHtml(message.payload.text)}</p>`);
+    }
+    content.addEventListener("click", (event) => {
+      if (event.target.closest(".fileDownloadButton")) return;
+      const opened = window.open(sourceUrl, "_blank", "noopener,noreferrer");
+      if (!opened) {
+        setStatus(els.chatStatus, "Не удалось открыть файл. Разрешите всплывающие окна.", true);
+      }
+    });
+  } else if (message.payload.type === "file") {
+    content.classList.add("fileMessage");
+    content.innerHTML = `
+      <span class="fileIcon"><i class="fa-solid fa-file-circle-exclamation"></i></span>
+      <span class="fileDetails">
+        <strong>${escapeHtml(message.payload.file?.name || "Файл")}</strong>
+        <span>Не удалось загрузить зашифрованный файл</span>
+      </span>
+    `;
+  } else {
+    content.textContent = message.payload.text || "";
+  }
+  const meta = createMessageMeta(message);
+  const reactionsHtml = renderMessageReactions(message);
+  if (reactionsHtml) {
+    const bottom = document.createElement("div");
+    bottom.className = "messageBottom";
+    bottom.insertAdjacentHTML("beforeend", reactionsHtml);
+    if (isPreviewMedia) {
+      messageMain.append(content, meta, bottom);
+    } else {
+      messageMain.classList.add("messageMain--with-reactions");
+      bottom.append(meta);
+      messageMain.append(content, bottom);
+    }
+  } else {
+    messageMain.append(content, meta);
+  }
+  bubbleInner.append(messageMain);
+  observeLazyMediaBubble(bubble, message);
+  return bubble;
 }
 
 function renderActiveChat(options = {}) {
@@ -4863,6 +5715,12 @@ function renderActiveChat(options = {}) {
     returnToMobileChatList();
   });
   const chatMessages = state.messages.filter((message) => message.peer_id === chat.userId);
+  if (options.loading && !chatMessages.length) {
+    els.messages.innerHTML = messageSkeletonHtml();
+    lastActiveChatRenderSignature = "";
+    pendingActiveChatRender = false;
+    return;
+  }
   const searchMatches = getChatSearchMatches(chatMessages);
   updateChatSearchPanel(chatMessages.length, searchMatches);
   renderPinnedPanel();
@@ -4907,184 +5765,7 @@ function renderActiveChat(options = {}) {
       previousSender = senderKey;
     }
 
-    const bubble = document.createElement("article");
-    const isSelected = selectedMessageIds.has(message.id);
-    const isSearchTarget = chatSearch.active && chatSearch.currentMessageId === message.id;
-    bubble.className = `bubble ${selectionMode ? "selectable" : ""} ${isSelected ? "selected" : ""} ${isSearchTarget ? "searchTarget" : ""}`;
-    bubble.dataset.messageId = message.id;
-    bubble.addEventListener("contextmenu", (event) => showMessageContextMenu(event, message));
-    bindMobileMessageLongPress(bubble, message);
-    bubble.addEventListener("dblclick", (event) => {
-      event.preventDefault();
-      toggleMessageSelection(message);
-    });
-    if (selectionMode) {
-      const selectButton = document.createElement("button");
-      selectButton.type = "button";
-      selectButton.className = `messageSelectToggle ${isSelected ? "checked" : ""}`;
-      selectButton.title = isSelected ? "Снять выбор" : "Выбрать сообщение";
-      selectButton.innerHTML = isSelected ? '<i class="fa-solid fa-check"></i>' : "";
-      selectButton.addEventListener("click", (event) => {
-        event.stopPropagation();
-        toggleMessageSelection(message);
-      });
-      bubble.append(selectButton);
-    }
-    const bubbleInner = document.createElement("div");
-    bubbleInner.className = "bubbleInner";
-    bubble.append(bubbleInner);
-    if (message.payload.replyTo) {
-      const reply = document.createElement("div");
-      reply.className = "replyInMessage";
-      reply.innerHTML = `
-        <strong>${escapeHtml(message.payload.replyTo.author || "Сообщение")}</strong>
-        <span>${escapeHtml(message.payload.replyTo.preview || "")}</span>
-      `;
-      bubbleInner.append(reply);
-    }
-    const messageMain = document.createElement("div");
-    messageMain.className = "messageMain";
-    const content = document.createElement("div");
-    content.className = "messageContent";
-    const filePayload = message.payload.file;
-    const isPreviewMedia = message.payload.type === "file"
-      && filePayload?.dataUrl
-      && privacySettings().media.previewMedia
-      && (isImageFile(filePayload) || isVideoFile(filePayload));
-    if (message.payload.type === "voice" && message.payload.voice?.dataUrl) {
-      const voice = message.payload.voice;
-      const duration = voice.duration || 0;
-      const hasUnlistenedDot = shouldShowVoiceUnlistenedDot(message);
-      content.classList.add("voiceMessage");
-      content.dataset.voiceDuration = String(duration);
-      content.innerHTML = `
-        <button class="voicePlayButton" type="button" title="Прослушать"><i class="fa-solid fa-play"></i></button>
-        <div class="voiceBody">
-          <div class="voiceWaveform">${voiceWaveformHtml(voice.waveform || Math.round(duration))}</div>
-          <div class="voiceInfo"><span>${formatDuration(duration)}</span>${hasUnlistenedDot ? '<i class="voiceUnlistenedDot" aria-hidden="true"></i>' : ""}</div>
-        </div>
-        <audio preload="metadata" src="${escapeHtml(voice.dataUrl)}"></audio>
-      `;
-      const voiceAudio = content.querySelector("audio");
-      const voiceButton = content.querySelector(".voicePlayButton");
-      const voiceIcon = voiceButton.querySelector("i");
-      voiceButton.addEventListener("click", () => {
-        if (voiceAudio.paused) {
-          voiceAudio.play().catch(() => setStatus(els.chatStatus, "Не удалось воспроизвести голосовое сообщение", true));
-        } else {
-          voiceAudio.pause();
-        }
-      });
-      voiceAudio.addEventListener("play", () => {
-        voiceIcon.className = "fa-solid fa-pause";
-        content.classList.add("playing");
-        markVoiceListened(message).catch(() => {});
-        if (message.direction === "in") {
-          content.querySelector(".voiceUnlistenedDot")?.remove();
-          message.voice_listened_by_me = true;
-        }
-        updateVoicePlaybackProgress(content, voiceAudio);
-      });
-      voiceAudio.addEventListener("timeupdate", () => {
-        updateVoicePlaybackProgress(content, voiceAudio);
-      });
-      voiceAudio.addEventListener("pause", () => {
-        voiceIcon.className = "fa-solid fa-play";
-        content.classList.remove("playing");
-        updateVoicePlaybackProgress(content, voiceAudio);
-      });
-      voiceAudio.addEventListener("ended", () => {
-        voiceAudio.currentTime = 0;
-        voiceIcon.className = "fa-solid fa-play";
-        content.classList.remove("playing");
-        updateVoicePlaybackProgress(content, voiceAudio);
-      });
-      voiceAudio.addEventListener("error", () => {
-        setStatus(els.chatStatus, "Не удалось воспроизвести голосовое сообщение", true);
-      });
-    } else if (message.payload.type === "file" && message.payload.file?.dataUrl) {
-      const file = message.payload.file;
-      if (isPreviewMedia) {
-        const caption = message.payload.text || "";
-        const upload = message.payload.upload;
-        const uploadProgress = Math.max(0, Math.min(100, Number(upload?.progress || 0)));
-        content.classList.add("imageMessage");
-        content.classList.toggle("videoMessage", isVideoFile(file));
-        content.classList.toggle("uploadingMedia", Boolean(upload && upload.status !== "sent"));
-        bubble.classList.add("bubble--media");
-        messageMain.classList.add("messageMain--media");
-        messageMain.classList.toggle("messageMain--caption", Boolean(caption));
-        const previewTag = upload ? "div" : "button";
-        content.innerHTML = `
-          <${previewTag} class="imagePreviewButton" ${upload ? "" : `type="button" title="${isVideoFile(file) ? "Открыть видео" : "Открыть изображение"}"`}>
-            ${
-              isVideoFile(file)
-                ? upload
-                  ? `<video src="${escapeHtml(file.dataUrl)}" preload="metadata" muted playsinline></video><span class="uploadProgressOverlay" style="--upload-progress:${uploadProgress * 3.6}deg"><span class="uploadProgressRing"></span><button class="uploadCancelButton" type="button" data-cancel-upload="${escapeHtml(message.id)}" title="Отменить отправку"><i class="fa-solid fa-xmark"></i></button></span>`
-                  : `<video src="${escapeHtml(file.dataUrl)}" preload="metadata" muted playsinline></video><span class="videoPlayOverlay"><i class="fa-solid fa-play"></i></span>`
-                : `<img src="${escapeHtml(file.dataUrl)}" alt="${escapeHtml(file.name || "Изображение")}" loading="lazy" />`
-            }
-            ${caption ? `<span class="imageCaption">${escapeHtml(caption)}</span>` : ""}
-          </${previewTag}>
-        `;
-        if (!upload) {
-          content.querySelector(".imagePreviewButton").addEventListener("click", () => openMediaViewer(file));
-        }
-      } else {
-      content.classList.add("fileMessage");
-      content.innerHTML = `
-        <span class="fileIcon"><i class="fa-solid fa-file"></i></span>
-        <span class="fileDetails">
-          <strong>${escapeHtml(file.name || "Файл")}</strong>
-          <span>${escapeHtml(formatFileSize(file.size || 0))}</span>
-        </span>
-        <a class="fileDownloadButton" href="${escapeHtml(file.dataUrl)}" download="${escapeHtml(file.name || "file")}" title="Скачать">
-          <i class="fa-solid fa-download"></i>
-        </a>
-      `;
-      if (message.payload.text) {
-        content.insertAdjacentHTML("beforeend", `<p class="fileCaption">${escapeHtml(message.payload.text)}</p>`);
-      }
-      content.addEventListener("click", (event) => {
-        if (event.target.closest(".fileDownloadButton")) return;
-        const opened = window.open(file.dataUrl, "_blank", "noopener,noreferrer");
-        if (!opened) {
-          setStatus(els.chatStatus, "Не удалось открыть файл. Разрешите всплывающие окна.", true);
-        }
-      });
-      }
-    } else if (message.payload.type === "file") {
-      content.classList.add("fileMessage");
-      content.innerHTML = `
-        <span class="fileIcon"><i class="fa-solid fa-file-circle-exclamation"></i></span>
-        <span class="fileDetails">
-          <strong>${escapeHtml(message.payload.file?.name || "Файл")}</strong>
-          <span>Не удалось загрузить зашифрованный файл</span>
-        </span>
-      `;
-    } else {
-      content.textContent = message.payload.text || "";
-    }
-    const meta = document.createElement("time");
-    meta.className = "messageMeta";
-    meta.innerHTML = `<span>${timeOnly(message.created_at)}${message.payload.edited ? " · изменено" : ""}</span>${readReceiptHtml(message)}`;
-    const reactionsHtml = renderMessageReactions(message);
-    if (reactionsHtml) {
-      const bottom = document.createElement("div");
-      bottom.className = "messageBottom";
-      bottom.insertAdjacentHTML("beforeend", reactionsHtml);
-      if (isPreviewMedia) {
-        messageMain.append(content, meta, bottom);
-      } else {
-        messageMain.classList.add("messageMain--with-reactions");
-        bottom.append(meta);
-        messageMain.append(content, bottom);
-      }
-    } else {
-      messageMain.append(content, meta);
-    }
-    bubbleInner.append(messageMain);
-    currentGroup.append(bubble);
+    currentGroup.append(createMessageBubble(message));
   }
 
   if (chatMessages.some((message) => message.direction === "in" && !message.read_at)) {
@@ -5117,6 +5798,11 @@ document.addEventListener("selectionchange", () => {
   });
 });
 
+els.messages.addEventListener("scroll", () => {
+  if (els.messages.scrollTop > 90) return;
+  loadOlderMessages(state.activeChatId).catch((error) => setStatus(els.chatStatus, error.message, true));
+});
+
 els.messages.addEventListener("click", async (event) => {
   const cancelUploadButton = event.target.closest("[data-cancel-upload]");
   if (cancelUploadButton) {
@@ -5143,11 +5829,13 @@ els.messages.addEventListener("click", async (event) => {
 els.logoutButton.addEventListener("click", () => {
   clearInterval(state.timer);
   disconnectChatSocket();
+  shutdownCryptoWorker();
   if (voiceAudioContext) {
     cancelVoiceRecording();
   }
   api("/api/logout", { method: "POST" }).catch(() => {});
   clearLocalSession();
+  clearManagedObjectUrls();
   readReceiptStates.clear();
   Object.assign(state, {
     token: null,
@@ -5263,6 +5951,12 @@ chatContextMenu.addEventListener("click", async (event) => {
     } else if (action === "unpin-chat") {
       await setChatPinned(chat, false);
       setStatus(els.chatStatus, "Чат откреплен");
+    } else if (action === "mute-chat") {
+      await setChatMuted(chat, true);
+      setStatus(els.chatStatus, "Уведомления отключены");
+    } else if (action === "unmute-chat") {
+      await setChatMuted(chat, false);
+      setStatus(els.chatStatus, "Уведомления включены");
     } else if (action === "delete-chat-self") {
       await deleteChat(chat, "self");
       setStatus(els.chatStatus, "Чат удален из списка");
@@ -5454,6 +6148,8 @@ async function restoreSession() {
     openMessenger();
   } catch (_error) {
     clearLocalSession();
+    clearManagedObjectUrls();
+    shutdownCryptoWorker();
     Object.assign(state, {
       token: null,
       userId: null,

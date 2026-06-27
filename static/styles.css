@@ -432,8 +432,8 @@ textarea:focus {
   z-index: 0;
   background-image: var(--theme-background);
   background-color: var(--bg);
-  background-size: var(--chat-bg-size) var(--chat-bg-size);
   background-repeat: no-repeat;
+  background-size: cover;
   background-position: center;
   filter: saturate(0.82) brightness(0.68);
 }
@@ -715,11 +715,29 @@ textarea:focus {
   transform: translateX(0);
 }
 
-.chatItem strong {
+.chatNameLine {
   grid-column: 2;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chatItem strong {
+  min-width: 0;
   color: var(--text);
   font-size: calc(16px * var(--message-scale));
   line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chatMutedIcon {
+  flex: 0 0 auto;
+  color: rgba(147, 167, 192, 0.72);
+  font-size: 12px;
 }
 
 .chatItem .avatarSmall {
@@ -729,6 +747,10 @@ textarea:focus {
 
 .chatItem.active strong {
   color: white;
+}
+
+.chatItem.active .chatMutedIcon {
+  color: rgba(232, 241, 255, 0.58);
 }
 
 .foundUser span,
@@ -897,6 +919,212 @@ textarea:focus {
   line-height: 1.4;
 }
 
+.skeletonBlock {
+  position: relative;
+  overflow: hidden;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(25, 38, 57, 0.9), rgba(14, 24, 38, 0.88));
+}
+
+.skeletonBlock::after,
+.chatSkeletonItem::after,
+.messageSkeletonBubble::after,
+.settingsSkeletonCard::after,
+.profileSkeletonCard::after,
+.mediaSkeletonPreview::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-120%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.075),
+    rgba(var(--accent-rgb), 0.07),
+    transparent
+  );
+  animation: skeletonShimmer 1.45s ease-in-out infinite;
+}
+
+@keyframes skeletonShimmer {
+  to {
+    transform: translateX(120%);
+  }
+}
+
+.chatSkeletonList {
+  display: grid;
+}
+
+.chatSkeletonItem {
+  position: relative;
+  min-height: calc(68px * var(--message-scale));
+  padding: 13px calc(18px * var(--message-scale));
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-rows: auto auto;
+  gap: 8px 12px;
+  align-items: center;
+  overflow: hidden;
+  border-bottom: 1px solid var(--line);
+}
+
+.chatSkeletonAvatar {
+  grid-row: 1 / span 2;
+  width: 42px;
+  height: 42px;
+}
+
+.chatSkeletonName {
+  width: min(170px, 58%);
+  height: 14px;
+}
+
+.chatSkeletonPreview {
+  width: min(230px, 78%);
+  height: 11px;
+}
+
+.chatSkeletonTime {
+  grid-column: 3;
+  grid-row: 1;
+  width: 42px;
+  height: 10px;
+}
+
+.searchSkeletonList {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+}
+
+.searchSkeletonList .chatSkeletonItem {
+  min-height: 58px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: rgba(8, 16, 28, 0.54);
+}
+
+.searchSkeletonList .chatSkeletonPreview {
+  grid-column: 2 / span 2;
+}
+
+.messageSkeletonList {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.messageSkeletonRow {
+  max-width: min(700px, 84%);
+  display: flex;
+}
+
+.messageSkeletonRow.out {
+  align-self: flex-end;
+  justify-content: flex-end;
+}
+
+.messageSkeletonRow.in {
+  align-self: flex-start;
+  justify-content: flex-start;
+}
+
+.messageSkeletonBubble {
+  position: relative;
+  overflow: hidden;
+  min-width: 150px;
+  width: var(--skeleton-width, 260px);
+  min-height: var(--skeleton-height, 52px);
+  border-radius: 20px 5px 20px 5px;
+  background: linear-gradient(135deg, rgba(25, 39, 58, 0.84), rgba(12, 23, 37, 0.82));
+}
+
+.messageSkeletonRow.out .messageSkeletonBubble {
+  border-radius: 5px 20px 5px 20px;
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.28), rgba(16, 29, 45, 0.86));
+}
+
+.messageSkeletonBubble.mediaSkeletonBubble {
+  width: min(340px, 64vw);
+  min-height: 220px;
+  border-radius: 18px;
+}
+
+.mediaSkeletonPreview {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 220px;
+  aspect-ratio: var(--media-aspect-ratio, 4 / 3);
+  border-radius: 16px;
+  border: 2px solid rgba(var(--accent-rgb), 0.22);
+  background: linear-gradient(135deg, rgba(14, 28, 46, 0.92), rgba(8, 18, 30, 0.88));
+}
+
+.profileSkeletonBody {
+  display: grid;
+  gap: 16px;
+}
+
+.profileSkeletonHeader {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+}
+
+.profileSkeletonAvatar {
+  width: 92px;
+  height: 92px;
+}
+
+.profileSkeletonName {
+  width: 150px;
+  height: 18px;
+}
+
+.profileSkeletonCard,
+.settingsSkeletonCard {
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+  background: rgba(7, 14, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+.profileSkeletonCard {
+  padding: 14px;
+  display: grid;
+  gap: 12px;
+}
+
+.profileSkeletonLine {
+  height: 13px;
+}
+
+.settingsSkeletonList {
+  display: grid;
+  gap: 10px;
+}
+
+.settingsSkeletonCard {
+  min-height: 58px;
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.settingsSkeletonTitle {
+  width: 46%;
+  height: 14px;
+}
+
+.settingsSkeletonText {
+  width: 74%;
+  height: 10px;
+}
+
 .chat {
   position: relative;
   min-width: 0;
@@ -904,8 +1132,6 @@ textarea:focus {
   --chat-header-height: 78px;
   --chat-overlays-height: 0px;
   --pinned-panel-height: 58px;
-  --chat-bg-min-size: 1040px;
-  --chat-bg-size: max(100%, var(--chat-bg-min-size));
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   background: transparent;
@@ -1376,12 +1602,20 @@ textarea:focus {
   padding: calc(20px + var(--chat-overlays-height)) 22px 20px;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   display: flex;
   flex-direction: column;
   gap: 14px;
   overscroll-behavior: contain;
   background: transparent;
   transition: padding-top 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.messages::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .emptyChatState {
@@ -1438,7 +1672,7 @@ textarea:focus {
   max-width: 100%;
   display: block;
   padding: calc(10px * var(--message-scale)) calc(13px * var(--message-scale));
-  border-radius: 14px 14px 14px 5px;
+  border-radius: 20px 5px 20px 5px;
   border: 0;
   background: transparent;
   box-shadow: none;
@@ -1457,14 +1691,8 @@ textarea:focus {
 }
 
 .bubble::after {
-  content: "";
-  position: absolute;
-  z-index: -2;
-  bottom: 0;
-  width: 28px;
-  height: 20px;
-  background: var(--bubble-bg);
-  background-size: calc(100% + 28px) 100%;
+  display: none;
+  content: none;
   pointer-events: none;
 }
 
@@ -1478,20 +1706,6 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-
-.messageGroup.in .bubble::after {
-  left: -13px;
-  background-position: left bottom;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M22 0C18.6 8.8 11.3 15.2 0 18H22V0Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M22 0C18.6 8.8 11.3 15.2 0 18H22V0Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
-}
-
-.messageGroup.out .bubble::after {
-  right: -13px;
-  background-position: right bottom;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M0 0C3.4 8.8 10.7 15.2 22 18H0V0Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M0 0C3.4 8.8 10.7 15.2 22 18H0V0Z' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
 }
 
 .replyInMessage {
@@ -1689,7 +1903,7 @@ textarea:focus {
 
 .messageGroup.out .bubble {
   --bubble-bg: var(--out-bubble);
-  border-radius: 14px 14px 5px 14px;
+  border-radius: 5px 20px 5px 20px;
 }
 
 .messageGroup.out .bubble::before {
@@ -1743,8 +1957,8 @@ textarea:focus {
 }
 
 .bubble--media::after {
-  z-index: 0;
-  background: var(--bubble-bg);
+  display: none;
+  content: none;
 }
 
 .bubble--media .bubbleInner {
@@ -2126,6 +2340,7 @@ textarea:focus {
   isolation: isolate;
   width: 100%;
   min-height: 220px;
+  aspect-ratio: var(--media-aspect-ratio, auto);
   padding: 0;
   border: 2px solid transparent;
   border-radius: 16px;
@@ -2163,6 +2378,7 @@ textarea:focus {
 .imagePreviewButton img,
 .imagePreviewButton video {
   width: 100%;
+  height: 100%;
   min-height: 120px;
   max-height: 420px;
   display: block;
@@ -2174,21 +2390,85 @@ textarea:focus {
   pointer-events: none;
 }
 
+.mediaLazyPlaceholder {
+  min-width: min(320px, 64vw);
+  min-height: 220px;
+  padding: 0;
+  place-items: center;
+  color: rgba(232, 241, 255, 0.74);
+  background:
+    radial-gradient(circle at 50% 50%, rgba(var(--accent-rgb), 0.22), transparent 44%),
+    linear-gradient(135deg, rgba(9, 20, 34, 0.92), rgba(14, 28, 46, 0.82)) padding-box,
+    var(--bubble-bg) border-box;
+  cursor: default;
+}
+
+.mediaLazyLoader {
+  position: relative;
+  width: 66px;
+  height: 66px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: conic-gradient(
+    rgba(255, 255, 255, 0.88) 0deg,
+    rgba(255, 255, 255, 0.88) 94deg,
+    rgba(255, 255, 255, 0.18) 94deg,
+    rgba(255, 255, 255, 0.18) 360deg
+  );
+  animation: lazyMediaRingSpin 1.05s linear infinite;
+}
+
+.mediaLazyLoader::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: inherit;
+  background: rgba(8, 15, 26, 0.68);
+  backdrop-filter: blur(10px);
+}
+
+.mediaLazyLoader > span {
+  position: relative;
+  z-index: 1;
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1;
+  animation: lazyMediaIconCounterSpin 1.05s linear infinite;
+}
+
+.mediaLazyPlaceholder--error {
+  color: rgba(254, 202, 202, 0.9);
+}
+
+@keyframes lazyMediaRingSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes lazyMediaIconCounterSpin {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
 .videoMessage {
   width: fit-content;
   max-width: min(360px, 64vw);
 }
 
 .videoMessage .imagePreviewButton {
-  width: fit-content;
+  width: min(360px, 64vw);
   min-height: 0;
   display: block;
 }
 
 .videoMessage .imagePreviewButton video {
-  width: auto;
-  max-width: min(360px, 64vw);
-  height: auto;
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
   min-height: 0;
   max-height: 420px;
   object-fit: contain;
@@ -2988,6 +3268,14 @@ textarea:focus {
   min-height: 42px;
   max-height: 120px;
   overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.composer textarea::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .composerIconButton {
@@ -5247,11 +5535,12 @@ textarea:focus {
   }
 
   .videoMessage .imagePreviewButton {
+    width: min(300px, 78vw);
     min-height: 0;
   }
 
   .videoMessage .imagePreviewButton video {
-    max-width: min(300px, 78vw);
+    max-width: 100%;
     min-height: 0;
   }
 

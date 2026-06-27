@@ -253,13 +253,14 @@ def init_db() -> None:
                 user_id TEXT NOT NULL,
                 hidden_at INTEGER,
                 pinned_at INTEGER,
+                muted_at INTEGER,
                 PRIMARY KEY (conversation_id, user_id),
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_conversation_settings_user
-                ON conversation_settings(user_id, pinned_at, hidden_at);
+                ON conversation_settings(user_id, pinned_at, hidden_at, muted_at);
 
             CREATE TABLE IF NOT EXISTS auth_sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -331,15 +332,21 @@ def init_db() -> None:
                 user_id TEXT NOT NULL,
                 hidden_at INTEGER,
                 pinned_at INTEGER,
+                muted_at INTEGER,
                 PRIMARY KEY (conversation_id, user_id),
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             )
             """
         )
+        conversation_settings_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(conversation_settings)").fetchall()
+        }
+        if "muted_at" not in conversation_settings_columns:
+            db.execute("ALTER TABLE conversation_settings ADD COLUMN muted_at INTEGER")
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_conversation_settings_user "
-            "ON conversation_settings(user_id, pinned_at, hidden_at)"
+            "ON conversation_settings(user_id, pinned_at, hidden_at, muted_at)"
         )
 
 
@@ -951,10 +958,10 @@ def update_conversation_settings(conversation_id: str):
     if error:
         return error
     body = request.get_json(silent=True) or {}
-    if "pinned" not in body:
-        return jsonify({"error": "Missing fields: pinned"}), 400
-    pinned = bool(body.get("pinned"))
-    pinned_at = now() if pinned else None
+    if "pinned" not in body and "muted" not in body:
+        return jsonify({"error": "Missing fields: pinned or muted"}), 400
+    pinned_at = now() if bool(body.get("pinned")) else None if "pinned" in body else None
+    muted_at = now() if bool(body.get("muted")) else None if "muted" in body else None
 
     with db_lock, connect() as db:
         participant = db.execute(
@@ -967,14 +974,26 @@ def update_conversation_settings(conversation_id: str):
         ).fetchone()
         if not participant:
             return jsonify({"error": "Conversation not found"}), 404
+        existing = db.execute(
+            """
+            SELECT pinned_at, muted_at
+            FROM conversation_settings
+            WHERE conversation_id = ? AND user_id = ?
+            """,
+            (conversation_id, user_id),
+        ).fetchone()
+        next_pinned_at = pinned_at if "pinned" in body else (existing["pinned_at"] if existing else None)
+        next_muted_at = muted_at if "muted" in body else (existing["muted_at"] if existing else None)
         db.execute(
             """
-            INSERT INTO conversation_settings (conversation_id, user_id, pinned_at)
-            VALUES (?, ?, ?)
+            INSERT INTO conversation_settings (conversation_id, user_id, pinned_at, muted_at)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(conversation_id, user_id)
-            DO UPDATE SET pinned_at = excluded.pinned_at
+            DO UPDATE SET
+                pinned_at = excluded.pinned_at,
+                muted_at = excluded.muted_at
             """,
-            (conversation_id, user_id, pinned_at),
+            (conversation_id, user_id, next_pinned_at, next_muted_at),
         )
         peer_id = direct_peer_id(db, conversation_id, user_id)
     return jsonify(
@@ -982,7 +1001,8 @@ def update_conversation_settings(conversation_id: str):
             "ok": True,
             "conversation_id": conversation_id,
             "peer_id": peer_id,
-            "pinned_at": pinned_at,
+            "pinned_at": next_pinned_at,
+            "muted_at": next_muted_at,
         }
     )
 
@@ -1856,42 +1876,107 @@ def messages():
     user_id, error = require_user()
     if error:
         return error
+    peer_filter = request.args.get("peer_id") or None
+    before_raw = request.args.get("before")
+    try:
+        before = int(before_raw) if before_raw else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid before"}), 400
+    try:
+        limit = int(request.args.get("limit") or 50)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid limit"}), 400
+    limit = max(1, min(limit, 100))
+    fetch_limit = limit + 1
 
     with connect() as db:
-        rows = db.execute(
-            """
-            SELECT
-                m.id,
-                m.conversation_id,
-                m.sender_id,
-                m.recipient_id,
-                m.box_json,
-                m.created_at,
-                m.read_at,
-                peer.public_key_json AS peer_public_key_json,
-                peer.public_profile_json AS peer_public_profile_json,
-                peer.last_seen AS peer_last_seen
-            FROM messages m
-            JOIN conversation_participants own
-                ON own.conversation_id = m.conversation_id
-               AND own.user_id = ?
-            JOIN users peer
-                ON peer.id = CASE
-                    WHEN m.sender_id = ? THEN m.recipient_id
-                    ELSE m.sender_id
-                END
-            LEFT JOIN message_hides mh
-                ON mh.message_id = m.id
-               AND mh.user_id = ?
-            LEFT JOIN conversation_settings cs
-                ON cs.conversation_id = m.conversation_id
-               AND cs.user_id = ?
-            WHERE mh.message_id IS NULL
-              AND (cs.hidden_at IS NULL OR m.created_at > cs.hidden_at)
-            ORDER BY m.created_at ASC
-            """,
-            (user_id, user_id, user_id, user_id),
-        ).fetchall()
+        if peer_filter:
+            rows_desc = db.execute(
+                """
+                SELECT
+                    m.id,
+                    m.conversation_id,
+                    m.sender_id,
+                    m.recipient_id,
+                    m.box_json,
+                    m.created_at,
+                    m.read_at,
+                    peer.public_key_json AS peer_public_key_json,
+                    peer.public_profile_json AS peer_public_profile_json,
+                    peer.last_seen AS peer_last_seen
+                FROM messages m
+                JOIN conversation_participants own
+                    ON own.conversation_id = m.conversation_id
+                   AND own.user_id = ?
+                JOIN users peer
+                    ON peer.id = CASE
+                        WHEN m.sender_id = ? THEN m.recipient_id
+                        ELSE m.sender_id
+                    END
+                LEFT JOIN message_hides mh
+                    ON mh.message_id = m.id
+                   AND mh.user_id = ?
+                LEFT JOIN conversation_settings cs
+                    ON cs.conversation_id = m.conversation_id
+                   AND cs.user_id = ?
+                WHERE mh.message_id IS NULL
+                  AND peer.id = ?
+                  AND (? IS NULL OR m.created_at < ?)
+                  AND (cs.hidden_at IS NULL OR m.created_at > cs.hidden_at)
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                (user_id, user_id, user_id, user_id, peer_filter, before, before, fetch_limit),
+            ).fetchall()
+            has_more = len(rows_desc) > limit
+            rows = list(reversed(rows_desc[:limit]))
+        else:
+            rows = db.execute(
+                """
+                WITH visible_messages AS (
+                    SELECT
+                        m.id,
+                        m.conversation_id,
+                        m.sender_id,
+                        m.recipient_id,
+                        m.box_json,
+                        m.created_at,
+                        m.read_at,
+                        peer.public_key_json AS peer_public_key_json,
+                        peer.public_profile_json AS peer_public_profile_json,
+                        peer.last_seen AS peer_last_seen,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY m.conversation_id
+                            ORDER BY m.created_at DESC
+                        ) AS rn
+                    FROM messages m
+                    JOIN conversation_participants own
+                        ON own.conversation_id = m.conversation_id
+                       AND own.user_id = ?
+                    JOIN users peer
+                        ON peer.id = CASE
+                            WHEN m.sender_id = ? THEN m.recipient_id
+                            ELSE m.sender_id
+                        END
+                    LEFT JOIN message_hides mh
+                        ON mh.message_id = m.id
+                       AND mh.user_id = ?
+                    LEFT JOIN conversation_settings cs
+                        ON cs.conversation_id = m.conversation_id
+                       AND cs.user_id = ?
+                    WHERE mh.message_id IS NULL
+                      AND (cs.hidden_at IS NULL OR m.created_at > cs.hidden_at)
+                )
+                SELECT *
+                FROM visible_messages
+                WHERE rn <= ?
+                ORDER BY created_at ASC
+                """,
+                (user_id, user_id, user_id, user_id, limit),
+            ).fetchall()
+            has_more = False
+        message_ids = [row["id"] for row in rows]
+        message_placeholders = ",".join("?" for _ in message_ids)
         pin_rows = db.execute(
             """
             SELECT
@@ -1921,37 +2006,70 @@ def messages():
             """,
             (user_id, user_id, user_id, user_id),
         ).fetchall()
-        reaction_rows = db.execute(
-            """
-            SELECT r.message_id, r.user_id, r.reaction, r.created_at
-            FROM message_reactions r
-            JOIN messages m
-                ON m.id = r.message_id
-            JOIN conversation_participants own
-                ON own.conversation_id = m.conversation_id
-               AND own.user_id = ?
-            ORDER BY r.created_at ASC
-            """,
-            (user_id,),
-        ).fetchall()
-        voice_listen_rows = db.execute(
-            """
-            SELECT v.message_id, v.user_id, v.listened_at
-            FROM message_voice_listens v
-            JOIN messages m
-                ON m.id = v.message_id
-            JOIN conversation_participants own
-                ON own.conversation_id = m.conversation_id
-               AND own.user_id = ?
-            """,
-            (user_id,),
-        ).fetchall()
+        if message_ids and len(message_ids) <= 900:
+            reaction_rows = db.execute(
+                f"""
+                SELECT r.message_id, r.user_id, r.reaction, r.created_at
+                FROM message_reactions r
+                JOIN messages m
+                    ON m.id = r.message_id
+                JOIN conversation_participants own
+                    ON own.conversation_id = m.conversation_id
+                   AND own.user_id = ?
+                WHERE r.message_id IN ({message_placeholders})
+                ORDER BY r.created_at ASC
+                """,
+                (user_id, *message_ids),
+            ).fetchall()
+            voice_listen_rows = db.execute(
+                f"""
+                SELECT v.message_id, v.user_id, v.listened_at
+                FROM message_voice_listens v
+                JOIN messages m
+                    ON m.id = v.message_id
+                JOIN conversation_participants own
+                    ON own.conversation_id = m.conversation_id
+                   AND own.user_id = ?
+                WHERE v.message_id IN ({message_placeholders})
+                """,
+                (user_id, *message_ids),
+            ).fetchall()
+        elif message_ids:
+            reaction_rows = db.execute(
+                """
+                SELECT r.message_id, r.user_id, r.reaction, r.created_at
+                FROM message_reactions r
+                JOIN messages m
+                    ON m.id = r.message_id
+                JOIN conversation_participants own
+                    ON own.conversation_id = m.conversation_id
+                   AND own.user_id = ?
+                ORDER BY r.created_at ASC
+                """,
+                (user_id,),
+            ).fetchall()
+            voice_listen_rows = db.execute(
+                """
+                SELECT v.message_id, v.user_id, v.listened_at
+                FROM message_voice_listens v
+                JOIN messages m
+                    ON m.id = v.message_id
+                JOIN conversation_participants own
+                    ON own.conversation_id = m.conversation_id
+                   AND own.user_id = ?
+                """,
+                (user_id,),
+            ).fetchall()
+        else:
+            reaction_rows = []
+            voice_listen_rows = []
         setting_rows = db.execute(
             """
             SELECT
                 cs.conversation_id,
                 cs.hidden_at,
                 cs.pinned_at,
+                cs.muted_at,
                 peer.user_id AS peer_id
             FROM conversation_settings cs
             JOIN conversation_participants own
@@ -2021,10 +2139,18 @@ def messages():
             "peer_id": setting["peer_id"],
             "hidden_at": setting["hidden_at"],
             "pinned_at": setting["pinned_at"],
+            "muted_at": setting["muted_at"],
         }
         for setting in setting_rows
     ]
-    return jsonify({"messages": visible, "pins": pins, "chat_settings": chat_settings})
+    pagination = {
+        "peer_id": peer_filter,
+        "before": before,
+        "limit": limit,
+        "has_more": has_more,
+        "oldest_at": visible[0]["created_at"] if visible else None,
+    }
+    return jsonify({"messages": visible, "pins": pins, "chat_settings": chat_settings, "pagination": pagination})
 
 
 if __name__ == "__main__":
