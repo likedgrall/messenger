@@ -1703,7 +1703,7 @@ function connectChatSocket() {
   state.socketManualClose = false;
   state.socket = io({
     auth: { token: state.token },
-    transports: ["websocket", "polling"],
+    transports: ["polling", "websocket"],
     reconnection: true,
   });
   registerSocketHandlers(state.socket);
